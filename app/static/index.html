@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assignment Refinement</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --text:#1d2330; --muted:#6b7280; --accent:#2f6fed; --ok:#15803d; --bad:#b91c1c; --line:#dfe3ea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171f; --card:#1d222d; --text:#e6e9ef; --muted:#9aa3b2; --accent:#6b9bff; --ok:#4ade80; --bad:#f87171; --line:#2d3442; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui, Segoe UI, Roboto, sans-serif; }
+  main { max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  label { display:block; font-weight:600; margin: 12px 0 6px; }
+  input[type=text], input[type=password] { width:100%; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit; }
+  input[type=file] { width:100%; }
+  select { padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; }
+  .row > div { flex: 1 1 180px; }
+  button { margin-top: 16px; padding: 12px 18px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; width:100%; }
+  button:disabled { opacity:.5; cursor:default; }
+  .status { margin-top: 16px; white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; font-size: 14px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  a.dl { display:inline-block; margin: 6px 12px 0 0; color: var(--accent); font-weight: 600; }
+  details summary { cursor: pointer; color: var(--muted); }
+  small { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Assignment Refinement</h1>
+  <p class="sub">Upload a Word (.docx) file, get back the refined version.</p>
+
+  <div class="card">
+    <label for="key">API key</label>
+    <input id="key" type="password" placeholder="Paste your API key" autocomplete="off">
+    <small>Kept only in this browser tab. Closing the tab forgets it.</small>
+
+    <label for="file">Assignment (.docx)</label>
+    <input id="file" type="file" accept=".docx">
+
+    <details style="margin-top:12px">
+      <summary>Options</summary>
+      <div class="row" style="margin-top:12px">
+        <div>
+          <label for="english">English variant</label>
+          <select id="english">
+            <option value="auto">Auto-detect</option>
+            <option value="UK">UK</option>
+            <option value="US">US</option>
+          </select>
+        </div>
+        <div>
+          <label for="intensity">Editing intensity</label>
+          <select id="intensity">
+            <option value="light">Light</option>
+            <option value="medium" selected>Medium</option>
+            <option value="strong">Strong</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="wordLimit">Word limit</label>
+          <input id="wordLimit" type="text" value="3000">
+        </div>
+        <div>
+          <label for="refs">Check references (Crossref)</label>
+          <select id="refs">
+            <option value="true" selected>Yes</option>
+            <option value="false">No (offline)</option>
+          </select>
+        </div>
+      </div>
+    </details>
+
+    <button id="go" disabled>Refine document</button>
+    <div id="status" class="status"></div>
+    <div id="downloads"></div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const keyInput = $("key"), fileInput = $("file"), go = $("go"), status = $("status"), downloads = $("downloads");
+
+// Keep the key only for this tab (sessionStorage); it is never sent anywhere but this server.
+try { keyInput.value = sessionStorage.getItem("apiKey") || ""; } catch (e) {}
+keyInput.addEventListener("input", () => {
+  try { sessionStorage.setItem("apiKey", keyInput.value.trim()); } catch (e) {}
+  updateButton();
+});
+fileInput.addEventListener("change", updateButton);
+function updateButton() { go.disabled = !(keyInput.value.trim() && fileInput.files.length); }
+updateButton();
+
+function say(text, cls) { status.className = "status " + (cls || ""); status.textContent = text; }
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "X-API-Key": keyInput.value.trim(), ...(opts.headers || {}) } });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json()).detail || detail; } catch (e) {}
+    throw new Error(res.status + " " + detail);
+  }
+  return res;
+}
+
+go.addEventListener("click", async () => {
+  go.disabled = true;
+  downloads.innerHTML = "";
+  try {
+    const file = fileInput.files[0];
+    const options = {
+      english: $("english").value,
+      intensity: $("intensity").value,
+      word_limit: parseInt($("wordLimit").value, 10) || 3000,
+      check_references: $("refs").value === "true",
+    };
+    const form = new FormData();
+    form.append("file", file, file.name);
+    form.append("options", JSON.stringify(options));
+
+    say("Uploading " + file.name + " ...");
+    const created = await (await api("/api/jobs", { method: "POST", body: form })).json();
+    const jid = created.jid;
+
+    let job;
+    for (;;) {
+      job = await (await api("/api/jobs/" + jid)).json();
+      if (job.status === "done" || job.status === "failed") break;
+      const latest = job.progress && job.progress.latest ? "\n" + job.progress.latest : "";
+      say("Status: " + job.status + latest + "\n\nThis can take several minutes for long documents.");
+      await sleep(3000);
+    }
+
+    if (job.status === "failed") {
+      say("Refinement failed: " + (job.error || "unknown error"), "bad");
+      return;
+    }
+
+    const s = job.stats || {};
+    say("Done.\nEdits applied: " + (s.edits_applied ?? "-") +
+        "\nEdits needing review: " + (s.edits_need_review ?? "-") +
+        "\nWords: " + (s.words_before ?? "-") + " -> " + (s.words_after ?? "-") +
+        "\nFormat check: " + (s.format_integrity ?? "-"), "ok");
+
+    const base = "/api/jobs/" + jid;
+    const links = [
+      ["Refined document (.docx)", base + "/refined-doc", "refined.docx"],
+      ["Report (.xlsx)", base + "/report", "report.xlsx"],
+      ["Audit log (.json)", base + "/audit", "audit.json"],
+    ];
+    for (const [label, path, name] of links) {
+      const a = document.createElement("a");
+      a.className = "dl";
+      a.textContent = label;
+      a.href = "#";
+      a.addEventListener("click", async (e) => {
+        e.preventDefault();
+        try {
+          const blob = await (await api(path)).blob();
+          const url = URL.createObjectURL(blob);
+          const tmp = document.createElement("a");
+          tmp.href = url; tmp.download = name; tmp.click();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        } catch (err) { say("Download failed: " + err.message, "bad"); }
+      });
+      downloads.appendChild(a);
+    }
+  } catch (err) {
+    say("Error: " + err.message, "bad");
+  } finally {
+    updateButton();
+  }
+});
+</script>
+</body>
+</html>

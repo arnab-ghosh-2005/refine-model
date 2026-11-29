@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: refine-api
+    runtime: python
+    plan: standard            # 2 GB RAM is enough with USE_MODEL_REWRITE=false; use pro (4 GB) for the rewrite model
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: API_KEYS
+        sync: false            # set in the Render dashboard; comma-separated keys
+      - key: DATA_DIR
+        value: /var/data/refine
+      - key: HF_HOME
+        value: /var/data/hf
+      - key: USE_LANGUAGETOOL
+        value: "false"         # Render's Python runtime has no Java
+      - key: USE_MODEL_REWRITE
+        value: "false"         # set "true" on a 4 GB+ plan
+      - key: USE_NLI
+        value: "true"
+      - key: MAX_UPLOAD_MB
+        value: "25"
+    disk:
+      name: refine-data
+      mountPath: /var/data
+      sizeGB: 5

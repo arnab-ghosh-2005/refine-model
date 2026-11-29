@@ -1,0 +1,1614 @@
+"""
+refine_engine.py  -  Academic Writing Refinement Engine
+=======================================================
+Edits the TEXT of a .docx and nothing else.
+
+Guarantees (all verified automatically after every run):
+  * Every file inside the .docx except word/document.xml is copied byte-for-byte.
+  * Inside document.xml only the text of <w:t> elements changes. Paragraph count, run count,
+    run formatting, styles, tables, images, sections, numbering are structurally identical.
+  * Citations, numbers, currency, equations, quotations, acronyms and glossary terms are locked:
+    an edit that changes any of them is rolled back.
+  * Every edit passes a meaning gate (negation, modality, quantity words, similarity, optional NLI)
+    or it is rolled back to the original wording.
+
+It is an academic EDITOR: it never inserts invisible characters, deliberate errors or
+character substitutions, and it makes no claim about AI-detector scores.
+"""
+from __future__ import annotations
+
+import datetime
+import difflib
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import zipfile
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+
+from lxml import etree
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+def q(tag):
+    return "{%s}%s" % (W_NS, tag)
+
+
+# ----------------------------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------------------------
+@dataclass
+class Config:
+    english: str = "auto"              # "UK" | "US" | "auto" (follow the dominant spelling in the document)
+    intensity: str = "medium"          # light = artefacts+spelling | medium = +filler+grammar+targeted model | strong = +model on all sentences
+    use_languagetool: bool = True
+    use_model_rewrite: bool = True
+    use_nli: bool = True
+    rewrite_model: str = "grammarly/coedit-large"
+    sim_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    nli_model: str = "cross-encoder/nli-deberta-v3-small"
+    sim_threshold_model: float = 0.92   # meaning similarity needed for model rewrites
+    sim_threshold_rule: float = 0.85    # meaning similarity needed for rule/grammar edits
+    nli_threshold: float = 0.70         # min(entail A->B, entail B->A) for model rewrites
+    max_word_change_ratio: float = 0.40  # model rewrites may not change more than this share of words
+    max_length_change: float = 0.25      # model rewrites may not grow/shrink a sentence more than this
+    substantial_ratio: float = 0.25      # edits above this word-change ratio need author review
+    min_body_words: int = 12
+    edit_tables: bool = False
+    glossary: list = field(default_factory=list)   # extra protected terms, e.g. ["HELP debt", "Medicare levy"]
+    long_sentence_words: int = 40
+    model_batch_size: int = 16
+    # --- assignment rules (word limit / references) ---
+    word_limit: int = 3000              # assignment word limit; allowed range = limit +/- word_tolerance
+    word_tolerance: float = 0.10
+    trim_to_limit: bool = True          # remove low-value sentences when the text is above the range
+    word_count_offset: int = 0          # add/subtract to match how your platform counts (e.g. -150)
+    platform_word_count: int = 0        # optional: the count your platform shows for THIS document (sets the offset)
+    min_citations: int = 30             # distinct in-text citations required
+    min_verified_sources: int = 30      # references that must be verifiable on Crossref
+    max_ref_age_years: int = 10
+    check_references: bool = True       # look every reference up on Crossref (needs internet)
+    crossref_email: str = ""            # optional, makes Crossref treat you as a polite user
+
+
+# ----------------------------------------------------------------------------------------------
+# Protected content
+# ----------------------------------------------------------------------------------------------
+CIT_PAREN = re.compile(r"\((?=[^()]*\b(?:19|20)\d{2}[a-z]?\b)[^()]*[A-Z][^()]*\)")
+CIT_NARR = re.compile(
+    r"\b[A-Z][\w'’\-]+(?:\s+(?:and|&)\s+[A-Z][\w'’\-]+|\s+et al\.?)?\s*\((?:19|20)\d{2}[a-z]?(?:,\s*pp?\.?\s*\d+(?:[–-]\d+)?)?\)")
+CIT_NUM = re.compile(r"\[\d+(?:\s*[,–-]\s*\d+)*\]")
+NUM = r"[$£€]?\s?\d[\d,]*(?:\.\d+)?%?"
+EQUATION = re.compile(r"%s(?:\s*[×÷+\-−*/=≈<>≤≥]\s*%s)+" % (NUM, NUM))
+MONEY = re.compile(r"[$£€]\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:k|m|bn|million|billion))?")
+PERCENT = re.compile(r"\d[\d,]*(?:\.\d+)?\s?%")
+PLAIN_NUM = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?![\w])")
+QUOTE = re.compile(r"“[^”]+”|\"[^\"]+\"")
+ACRONYM = re.compile(r"\b[A-Z]{2,}[a-z]?\b|\b[A-Z][a-z]+[A-Z]\w*\b")
+IDENT = re.compile(r"\b\w+(?:[._]\w+)+(?:\s?\(\))?|\b\w+\s?\(\)")
+URL = re.compile(r"https?://\S+|\b[\w.+-]+@[\w-]+\.[\w.]+\b")
+
+NEGATION = re.compile(r"\b(?:not|no|never|none|neither|nor|cannot|without|nobody|nothing)\b|n['’]t\b", re.I)
+STRENGTH_WORDS = {
+    "all", "every", "each", "always", "only", "some", "several", "few", "many", "any", "both", "either",
+    "may", "might", "could", "would", "should", "must", "can", "will", "shall", "likely", "unlikely",
+    "probably", "possibly", "perhaps", "certainly", "significantly", "substantially", "approximately",
+    "roughly", "nearly", "almost", "barely", "less", "more", "fewer", "greater", "lower", "higher",
+    "increase", "decrease", "increases", "decreases", "increased", "decreased", "reduce", "reduces",
+    "reduced", "raise", "raises", "raised", "exceeds", "exceed", "below", "above", "before", "after",
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "twenty", "thirty", "hundred", "thousand", "million", "billion", "half", "quarter", "twice", "double",
+    "triple", "first", "second", "third", "highest", "lowest", "smallest", "largest", "costliest",
+}
+WORD = re.compile(r"[A-Za-z][A-Za-z'’\-]*")
+
+
+CODE_TERMS = ["datetime", "psutil", "shutil", "subprocess", "pathlib", "numpy", "pandas", "matplotlib", "tkinter",
+              "sqlite3", "argparse", "makedirs", "isdir", "listdir", "rmtree"]
+
+
+def protected_spans(text, glossary=()):
+    glossary = list(glossary) + CODE_TERMS
+    spans = []
+    for rx in (CIT_PAREN, CIT_NARR, CIT_NUM, QUOTE, URL, IDENT, EQUATION, MONEY, PERCENT, PLAIN_NUM, ACRONYM):
+        for m in rx.finditer(text):
+            spans.append((m.start(), m.end()))
+    for g in glossary:
+        if g:
+            for m in re.finditer(r"(?<!\w)" + re.escape(g) + r"(?!\w)", text):
+                spans.append((m.start(), m.end()))
+    spans.sort()
+    merged = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def protected_items(text, glossary=()):
+    items = []
+    for s, e in protected_spans(text, glossary):
+        items.append(re.sub(r"\s+", " ", text[s:e]))
+    return Counter(items)
+
+
+def overlaps(a, b, spans):
+    return any(a < e and b > s for s, e in spans)
+
+
+def mid_sentence_caps(text):
+    toks = re.findall(r"\b[A-Z][a-z]+\b", text)
+    first = re.match(r"\W*([A-Za-z][a-z]*)", text)
+    out = set(toks)
+    # the first word of a sentence is not evidence of a proper noun
+    if first and toks and first.group(1) in out and text.count(first.group(1)) == 1:
+        out.discard(first.group(1))
+    return out
+
+
+def meaning_signature(text):
+    low = text.lower()
+    neg = Counter(m.group(0).lower() for m in NEGATION.finditer(text))
+    words = Counter(w for w in re.findall(r"[a-z']+", low) if w in STRENGTH_WORDS)
+    return neg, words
+
+
+def cheap_gate(orig, cand, glossary=()):
+    """Deterministic guards that need no model.  Returns (ok, reason)."""
+    if not cand.strip():
+        return False, "empty result"
+    if protected_items(orig, glossary) != protected_items(cand, glossary):
+        return False, "protected item (citation/number/term) changed"
+    if mid_sentence_caps(orig) != mid_sentence_caps(cand):
+        return False, "proper noun / capitalised term changed"
+    n1, s1 = meaning_signature(orig)
+    n2, s2 = meaning_signature(cand)
+    if n1 != n2:
+        return False, "negation changed"
+    if s1 != s2:
+        return False, "qualifier / quantity / modality word changed"
+    return True, ""
+
+
+# ----------------------------------------------------------------------------------------------
+# Sentence splitting
+# ----------------------------------------------------------------------------------------------
+ABBR = ["et al.", "e.g.", "i.e.", "vs.", "etc.", "approx.", "No.", "Dr.", "Mr.", "Mrs.", "Ms.", "Prof.",
+        "Fig.", "Eq.", "Inc.", "Ltd.", "cf.", "pp.", "p.", "St."]
+
+
+def split_sentences(text):
+    chars = list(text)
+    for ab in ABBR:
+        for m in re.finditer(re.escape(ab), text):
+            for i in range(m.start(), m.end()):
+                if text[i] == ".":
+                    chars[i] = "\u2024"
+    masked = "".join(chars)
+    masked = re.sub(r"(?<=\d)\.(?=\d)", "\u2024", masked)
+    masked = re.sub(r"\b([A-Z])\.(?=\s[A-Z]\.)", "\\1\u2024", masked)
+    spans, start = [], 0
+    rx = re.compile(r"(?<=[.!?])(?:[\"'”’)\]]*)(\s+)(?=[\"'“‘(\[]?[A-Z0-9$£€])")
+    for m in rx.finditer(masked):
+        spans.append((start, m.start(1)))
+        start = m.end(1)
+    spans.append((start, len(text)))
+    out = []
+    for s, e in spans:
+        seg = text[s:e]
+        ls = len(seg) - len(seg.lstrip())
+        rs = len(seg) - len(seg.rstrip())
+        if seg.strip():
+            out.append((s + ls, e - rs))
+    return out
+
+
+# ----------------------------------------------------------------------------------------------
+# Spelling variants (UK / US)
+# ----------------------------------------------------------------------------------------------
+_IZE_STEMS = ["minim", "optim", "organ", "util", "recogn", "summar", "priorit", "emphas", "standard", "real",
+              "categor", "maxim", "stabil", "capital", "central", "special", "final", "character", "custom",
+              "author", "general", "digit", "legal", "visual", "memor", "familiar", "normal", "social"]
+_SUF_US = ["ize", "ized", "izes", "izing", "ization", "izations", "izer", "izers"]
+_SUF_UK = ["ise", "ised", "ises", "ising", "isation", "isations", "iser", "isers"]
+US2UK = {}
+for _st in _IZE_STEMS:
+    for _u, _k in zip(_SUF_US, _SUF_UK):
+        US2UK[_st + _u] = _st + _k
+for _u, _k in [
+    ("analyze", "analyse"), ("analyzed", "analysed"), ("analyzing", "analysing"), ("analyzes", "analyses"),
+    ("behavior", "behaviour"), ("behaviors", "behaviours"), ("behavioral", "behavioural"),
+    ("behaviorally", "behaviourally"), ("color", "colour"), ("colors", "colours"), ("colored", "coloured"),
+    ("center", "centre"), ("centers", "centres"), ("centered", "centred"), ("favor", "favour"),
+    ("favors", "favours"), ("favorable", "favourable"), ("favorite", "favourite"), ("labor", "labour"),
+    ("honor", "honour"), ("neighbor", "neighbour"), ("neighbors", "neighbours"), ("defense", "defence"),
+    ("offense", "offence"), ("catalog", "catalogue"), ("fulfill", "fulfil"), ("fulfillment", "fulfilment"),
+    ("enrollment", "enrolment"), ("gray", "grey"), ("skeptical", "sceptical"), ("skeptic", "sceptic"),
+    ("program's", "programme's"),
+]:
+    US2UK[_u] = _k
+UK2US = {v: k for k, v in US2UK.items() if v not in ("analyses", "programme's")}
+US_RX = re.compile(r"\b(" + "|".join(sorted(map(re.escape, US2UK), key=len, reverse=True)) + r")\b", re.I)
+UK_RX = re.compile(r"\b(" + "|".join(sorted(map(re.escape, UK2US), key=len, reverse=True)) + r")\b", re.I)
+
+
+def detect_variant(texts):
+    us = uk = 0
+    for t in texts:
+        us += len(US_RX.findall(t))
+        uk += len(UK_RX.findall(t))
+    return "UK" if uk >= us else "US", us, uk
+
+
+def _match_case(src, dst):
+    if src.isupper() and len(src) > 1:
+        return dst.upper()
+    if src[0].isupper():
+        return dst[0].upper() + dst[1:]
+    return dst
+
+
+# ----------------------------------------------------------------------------------------------
+# Rule library  (each returns list of (start, end, replacement, label))
+# ----------------------------------------------------------------------------------------------
+FILLERS = [
+    (r"\bit is (?:important|worth|essential|crucial|vital) to (?:note|mention|highlight|emphasi[sz]e|remember) that\s+", ""),
+    (r"\bit (?:should|must|can) be (?:noted|mentioned|emphasi[sz]ed|stressed) that\s+", ""),
+    (r"\bit is worth (?:noting|mentioning|highlighting) that\s+", ""),
+    (r"\bit goes without saying that\s+", ""),
+    (r"\bneedless to say,?\s+", ""),
+    (r"\bas a matter of fact,?\s+", ""),
+    (r"\bat the end of the day,?\s+", ""),
+    (r"\bin today[’']s (?:fast-paced|modern|digital|ever-changing|rapidly changing) (?:world|era|age|environment|landscape),?\s+", ""),
+    (r"\bin order to\b", "to"),
+    (r"\bso as to\b", "to"),
+    (r"\bdue to the fact that\b", "because"),
+    (r"\bowing to the fact that\b", "because"),
+    (r"\bin light of the fact that\b", "because"),
+    (r"\bin spite of the fact that\b", "although"),
+    (r"\bdespite the fact that\b", "although"),
+    (r"\bat this point in time\b", "now"),
+    (r"\bat the present time\b", "currently"),
+    (r"\bin the event that\b", "if"),
+    (r"\bfor the purpose of\b", "for"),
+    (r"\bwith regard to\b", "regarding"),
+    (r"\bin regard to\b", "regarding"),
+    (r"\bin close proximity to\b", "near"),
+    (r"\ba large number of\b", "many"),
+    (r"\bbasically,?\s+", ""),
+    (r"\bliterally,?\s+", ""),
+    (r"\breally\s+", ""),
+    (r"\bobviously,?\s+", ""),
+    (r"\bdelves into\b", "examines"),
+    (r"\bdelve into\b", "examine"),
+    (r"\bdelving into\b", "examining"),
+]
+FILLER_RX = [(re.compile(p, re.I), r) for p, r in FILLERS]
+
+
+def rule_artefacts(s, cfg, ctx):
+    out = []
+    for m in re.finditer(r"(?<=[A-Za-z0-9])-\s+(?=[a-z])", s):
+        nxt = re.match(r"\s*(and|or|to)\b", s[m.start() + 1:])
+        if nxt:
+            continue                                    # "pre- and post-war" is correct
+        out.append((m.start(), m.end(), "-", "Broken hyphen"))
+    for m in re.finditer(r"(?<=\S)[ \t]{2,}(?=\S)", s):
+        out.append((m.start(), m.end(), " ", "Double space"))
+    for m in re.finditer(r"\s+([,;:])(?=\s|$)", s):
+        out.append((m.start(), m.end(), m.group(1), "Space before punctuation"))
+    for m in re.finditer(r"(?<=[a-z])([,;])(?=[A-Za-z])", s):
+        out.append((m.start(), m.end(), m.group(1) + " ", "Missing space after punctuation"))
+    for m in re.finditer(r"\b([A-Za-z]{2,})\s+\1\b", s, flags=re.I):
+        if m.group(1).lower() in {"had", "that", "is", "can", "very", "so", "no"}:
+            continue
+        out.append((m.start(), m.end(), m.group(1), "Repeated word"))
+    return out
+
+
+def rule_filler(s, cfg, ctx):
+    if cfg.intensity == "light":
+        return []
+    out = []
+    for rx, rep in FILLER_RX:
+        for m in rx.finditer(s):
+            r = rep
+            if r and m.group(0)[0].isupper():
+                r = r[0].upper() + r[1:]
+            out.append((m.start(), m.end(), r, "Filler / wordy phrase"))
+    return out
+
+
+def rule_spelling(s, cfg, ctx):
+    variant = ctx.get("variant", "UK")
+    rx, table = (US_RX, US2UK) if variant == "UK" else (UK_RX, UK2US)
+    out = []
+    for m in rx.finditer(s):
+        w = m.group(0)
+        if w[0].isupper() and not w.isupper() and m.start() != 0:
+            continue                                    # mid-sentence Capitalised word = probable proper noun
+        if m.start() == 0 and re.match(r"\s+[A-Z]", s[m.end():m.end() + 2] or ""):
+            continue
+        dst = table[w.lower()]
+        out.append((m.start(), m.end(), _match_case(w, dst), "%s spelling consistency" % variant))
+    if variant == "UK":
+        for m in re.finditer(r"(?<=\d) percent\b", s):
+            out.append((m.start(), m.end(), " per cent", "UK spelling consistency"))
+    else:
+        for m in re.finditer(r"(?<=\d) per cent\b", s):
+            out.append((m.start(), m.end(), " percent", "US spelling consistency"))
+    return out
+
+
+RULES = [("Spacing / typography", rule_artefacts), ("Filler / wordy phrase", rule_filler),
+         ("Spelling consistency", rule_spelling)]
+
+
+def _apply_one(s, start, end, rep):
+    cand = s[:start] + rep + s[end:]
+    if start == 0 and rep == "" and cand and cand[0].islower() and s[:1].isupper():
+        cand = cand[0].upper() + cand[1:]
+    return cand
+
+
+# ----------------------------------------------------------------------------------------------
+# DOCX access
+# ----------------------------------------------------------------------------------------------
+COMPLEX_TAGS = {q(t) for t in (
+    "fldChar", "instrText", "fldSimple", "drawing", "pict", "object", "footnoteReference", "endnoteReference",
+    "del", "ins", "delText", "sym", "noBreakHyphen", "softHyphen", "ptab", "cr", "commentReference")}
+HEAD_RX = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s+\S")
+CAPTION_RX = re.compile(r"^\s*(Table|Figure|Fig\.|Chart|Source|Sources|Note|Notes)\b", re.I)
+META_RX = re.compile(r"^\s*(Date|Word Count|Student|Name|ID|Course|Unit|Module|Lecturer|Tutor)\s*:", re.I)
+REF_HEAD_RX = re.compile(r"^\s*(?:\d+\.?\s*)?(references?|reference list|bibliography|works cited)\s*$", re.I)
+TOC_HEAD_RX = re.compile(r"^\s*(table of contents|contents)\s*$", re.I)
+APPX_RX = re.compile(r"^\s*appendi(x|ces)\b", re.I)
+
+
+@dataclass
+class Para:
+    idx: int
+    el: object
+    text: str
+    in_table: bool
+    style: str
+    kind: str = "body"
+    section: str = "Front matter"
+    skip_reason: str = ""
+    complex: bool = False
+    bold_first_run: bool = False
+
+
+def visible_text(p):
+    out = []
+    for e in p.iter():
+        if e.tag == q("t"):
+            out.append(e.text or "")
+        elif e.tag == q("tab") and e.getparent() is not None and e.getparent().tag == q("r"):
+            out.append("\t")
+        elif e.tag == q("br") and e.getparent() is not None and e.getparent().tag == q("r"):
+            out.append("\n")
+    return "".join(out)
+
+
+def is_complex(p):
+    for e in p.iter():
+        if e.tag in COMPLEX_TAGS:
+            return True
+        if e.tag in (q("tab"), q("br")) and e.getparent() is not None and e.getparent().tag == q("r"):
+            return True
+    return False
+
+
+def looks_like_heading(text, style):
+    if style and (style.lower().startswith("heading") or style.lower() in ("title", "subtitle")):
+        return True
+    t = text.strip()
+    n = len(t.split())
+    if n == 0 or n > 30 or "\n" in t or "\t" in t:
+        return False
+    if t[-1] in ".!?;,:" or t.startswith("|") or CAPTION_RX.match(t) or META_RX.match(t):
+        return False
+    if HEAD_RX.match(t):
+        return True
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z'’\-]*", t) if len(w) > 3]
+    if not words:
+        return False
+    cap = sum(1 for w in words if w[0].isupper()) / len(words)
+    return cap >= 0.6
+
+
+class Docx:
+    def __init__(self, path):
+        self.path = path
+        with open(path, "rb") as f:
+            self.raw = f.read()
+        self.zin = zipfile.ZipFile(io.BytesIO(self.raw))
+        self.xml = self.zin.read("word/document.xml")
+        self.root = etree.fromstring(self.xml)
+        self.paras = []
+        self._classify()
+
+    def _classify(self):
+        in_refs = False
+        in_toc = False
+        section = "Front matter"
+        for i, p in enumerate(self.root.iter(q("p"))):
+            ppr = p.find(q("pPr"))
+            style = ""
+            if ppr is not None and ppr.find(q("pStyle")) is not None:
+                style = ppr.find(q("pStyle")).get(q("val"), "")
+            anc = {a.tag for a in p.iterancestors()}
+            in_table = q("tc") in anc
+            in_box = q("txbxContent") in anc
+            text = visible_text(p)
+            runs = p.findall(q("r"))
+            bold_first = False
+            if len(runs) > 1:
+                rpr = runs[0].find(q("rPr"))
+                bold_first = rpr is not None and rpr.find(q("b")) is not None
+            para = Para(i, p, text, in_table or in_box, style, complex=is_complex(p), bold_first_run=bold_first)
+            t = text.strip()
+            if not t:
+                para.kind, para.skip_reason = "empty", "empty"
+            elif in_table or in_box:
+                para.kind, para.skip_reason = "table", "inside table / text box (locked)"
+            elif re.search(r"\t\s*\d+\s*$", text) or re.search(r"\.{4,}\s*\d+\s*$", text):
+                para.kind, para.skip_reason = "toc", "table-of-contents line (locked)"
+            elif looks_like_heading(text, style):
+                para.kind, para.skip_reason = "heading", "heading (locked)"
+                if REF_HEAD_RX.match(t):
+                    in_refs, in_toc = True, False
+                elif TOC_HEAD_RX.match(t):
+                    in_toc, in_refs = True, False
+                elif APPX_RX.match(t):
+                    in_refs = in_toc = False
+                else:
+                    in_refs = in_toc = False
+                if style.lower() != "title" and not t.lower().startswith("comprehensive"):
+                    section = t
+                elif section == "Front matter":
+                    section = "Title / front matter"
+            elif in_toc:
+                para.kind, para.skip_reason = "toc", "contents list (locked)"
+            elif in_refs:
+                para.kind, para.skip_reason = "reference", "reference list (locked)"
+            elif t.startswith("|") and t.count("|") >= 4:
+                para.kind, para.skip_reason = "markdown", "raw markdown table (locked)"
+            elif CAPTION_RX.match(t):
+                para.kind, para.skip_reason = "caption", "caption / source line (locked)"
+            elif META_RX.match(t) or "\n" in text:
+                para.kind, para.skip_reason = "meta", "metadata line (locked)"
+            elif para.complex:
+                para.kind, para.skip_reason = "complex", "contains fields/tabs/images (locked)"
+            elif len(t.split()) < self_min_words(self):
+                para.kind, para.skip_reason = "short", "too short to edit safely"
+            else:
+                para.kind = "body"
+            para.section = section
+            self.paras.append(para)
+
+    min_body_words = 12
+
+
+def self_min_words(doc):
+    return doc.min_body_words
+
+
+# ----------------------------------------------------------------------------------------------
+# Writing edits back to runs
+# ----------------------------------------------------------------------------------------------
+def _tok(s):
+    return re.findall(r"\s+|\w+|[^\w\s]", s)
+
+
+def token_ops(a, b):
+    ta, tb = _tok(a), _tok(b)
+    oa = [0]
+    for t in ta:
+        oa.append(oa[-1] + len(t))
+    ob = [0]
+    for t in tb:
+        ob.append(ob[-1] + len(t))
+    sm = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
+    ops = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        ops.append((tag, oa[i1], oa[i2], b[ob[j1]:ob[j2]]))
+    return ops
+
+
+def write_paragraph_text(p_el, new_text):
+    """Replace the text of a paragraph while keeping every run (and its formatting) in place."""
+    ts = [t for t in p_el.iter(q("t"))]
+    old = [t.text or "" for t in ts]
+    S = "".join(old)
+    if S == new_text:
+        return False
+    starts, pos = [], 0
+    for o in old:
+        starts.append(pos)
+        pos += len(o)
+    ends = [s + len(o) for s, o in zip(starts, old)]
+    new = [""] * len(ts)
+
+    def seg_at(pos_):
+        for k in range(len(ts)):
+            if starts[k] <= pos_ < ends[k]:
+                return k
+        return len(ts) - 1
+
+    for tag, i1, i2, rep in token_ops(S, new_text):
+        if tag == "equal":
+            for k in range(len(ts)):
+                a, b = max(i1, starts[k]), min(i2, ends[k])
+                if a < b:
+                    new[k] += S[a:b]
+        elif tag in ("replace", "delete"):
+            new[seg_at(i1)] += rep
+        elif tag == "insert":
+            k = seg_at(i1 - 1) if i1 > 0 else 0
+            new[k] += rep
+    assert "".join(new) == new_text, "internal mapping error"
+    for t, txt in zip(ts, new):
+        if (t.text or "") != txt:
+            t.text = txt
+            if txt != txt.strip() or "  " in txt:
+                t.set(XML_SPACE, "preserve")
+    return True
+
+
+def blank_text_signature(xml_bytes):
+    root = etree.fromstring(xml_bytes)
+    for t in root.iter(q("t")):
+        t.text = ""
+        if XML_SPACE in t.attrib:
+            del t.attrib[XML_SPACE]
+    return etree.tostring(root, method="c14n")
+
+
+# ----------------------------------------------------------------------------------------------
+# Back-ends (all optional, all with graceful fall-backs)
+# ----------------------------------------------------------------------------------------------
+class Backends:
+    def __init__(self, cfg, log=print):
+        self.cfg, self.log = cfg, log
+        self.st = self.nli = self.rw = self.tok = self.lt = None
+        self.status = {}
+        self.device = "cpu"
+
+    def load(self):
+        cfg = self.cfg
+        try:
+            import torch
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            pass
+        try:
+            from sentence_transformers import SentenceTransformer
+            self.st = SentenceTransformer(cfg.sim_model, device=self.device)
+            self.status["meaning similarity"] = "OK  (%s on %s)" % (cfg.sim_model, self.device)
+        except Exception as e:
+            self.status["meaning similarity"] = "FALLBACK TF-IDF (%s)" % str(e)[:80]
+        if cfg.use_nli:
+            try:
+                from sentence_transformers import CrossEncoder
+                self.nli = CrossEncoder(cfg.nli_model, device=self.device)
+                self.status["NLI meaning check"] = "OK  (%s)" % cfg.nli_model
+            except Exception as e:
+                self.status["NLI meaning check"] = "OFF (%s)" % str(e)[:80]
+        if cfg.use_languagetool and cfg.intensity != "light":
+            try:
+                import language_tool_python
+                self.lt = language_tool_python.LanguageTool("en-GB" if cfg.english != "US" else "en-US")
+                self.status["LanguageTool grammar"] = "OK"
+            except Exception as e:
+                self.status["LanguageTool grammar"] = "OFF (%s)" % str(e)[:80]
+        if cfg.use_model_rewrite and cfg.intensity != "light":
+            try:
+                from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+                self.tok = AutoTokenizer.from_pretrained(cfg.rewrite_model)
+                self.rw = AutoModelForSeq2SeqLM.from_pretrained(cfg.rewrite_model).to(self.device).eval()
+                self.status["grammar / clarity model"] = "OK  (%s on %s)" % (cfg.rewrite_model, self.device)
+            except Exception as e:
+                self.status["grammar / clarity model"] = "OFF (%s)" % str(e)[:80]
+        return self
+
+    # --- similarity -------------------------------------------------------------------------
+    def similarity(self, A, B):
+        if not A:
+            return []
+        if self.st is not None:
+            import numpy as np
+            ea = self.st.encode(A, convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
+            eb = self.st.encode(B, convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
+            return [float(x) for x in (ea * eb).sum(axis=1)]
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True)
+        vec.fit(A + B)
+        xa, xb = vec.transform(A), vec.transform(B)
+        return [float(xa[i].multiply(xb[i]).sum()) for i in range(len(A))]
+
+    def entailment(self, A, B):
+        """min( P(A entails B), P(B entails A) ) for every pair; None when NLI is off."""
+        if self.nli is None or not A:
+            return [None] * len(A)
+        import numpy as np
+        lab = {int(k): v.lower() for k, v in self.nli.model.config.id2label.items()}
+        ent = [k for k, v in lab.items() if "entail" in v][0]
+
+        def probs(pairs):
+            lg = np.array(self.nli.predict(pairs, batch_size=32))
+            e = np.exp(lg - lg.max(axis=1, keepdims=True))
+            return (e / e.sum(axis=1, keepdims=True))[:, ent]
+
+        p1, p2 = probs(list(zip(A, B))), probs(list(zip(B, A)))
+        return [float(min(x, y)) for x, y in zip(p1, p2)]
+
+    # --- language tool ----------------------------------------------------------------------
+    def lt_matches(self, s):
+        if self.lt is None:
+            return []
+        out = []
+        try:
+            for m in self.lt.check(s):
+                g = lambda *names: next((getattr(m, n) for n in names if hasattr(m, n)), None)
+                out.append(dict(
+                    offset=g("offset"), length=g("errorLength", "error_length"),
+                    repl=list(g("replacements") or []), rule=g("ruleId", "rule_id") or "",
+                    cat=(g("category") or ""), type=(g("ruleIssueType", "rule_issue_type") or ""),
+                    msg=g("message") or ""))
+        except Exception as e:  # noqa
+            self.status["LanguageTool grammar"] = "ERROR during run (%s)" % str(e)[:60]
+            self.lt = None
+        return out
+
+    # --- rewriting --------------------------------------------------------------------------
+    def rewrite(self, sentences, prompt):
+        if self.rw is None or not sentences:
+            return [None] * len(sentences)
+        import torch
+        out = []
+        bs = self.cfg.model_batch_size
+        for i in range(0, len(sentences), bs):
+            batch = [prompt + s for s in sentences[i:i + bs]]
+            enc = self.tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=256).to(self.device)
+            with torch.no_grad():
+                gen = self.rw.generate(**enc, max_new_tokens=int(enc["input_ids"].shape[1] * 1.4) + 8,
+                                       num_beams=4, early_stopping=True)
+            out.extend(self.tok.batch_decode(gen, skip_special_tokens=True))
+        return [o.strip() for o in out]
+
+
+# ----------------------------------------------------------------------------------------------
+# Review / flag heuristics (never change the document)
+# ----------------------------------------------------------------------------------------------
+BUZZ = ["rapidly evolving", "industry dynamics", "necessitating", "actionable", "empirically validated",
+        "strategic exposure", "resource deployment", "sustainable market", "market opportunities", "holistic",
+        "paradigm", "synergy", "synergies", "leverage", "cutting-edge", "in today's", "landscape", "multifaceted",
+        "pivotal", "delve", "tapestry", "underscore", "foster", "streamline", "seamless", "critical synthesis",
+        "classical theoretical models", "scholarly standpoint", "managerial standpoint", "decision-makers require",
+        "imperatives", "robust framework", "comprehensive understanding", "ever-evolving", "game-changer",
+        "unlock the potential", "transformative", "paramount", "plethora", "myriad", "intricate interplay"]
+CLAIM_CUES = re.compile(
+    r"\b(?:research (?:shows?|suggests?|indicates?|has shown|demonstrates?)|studies (?:show|suggest|indicate|have shown|demonstrate)|"
+    r"evidence (?:shows?|suggests?|indicates?|demonstrates?)|it is widely|widely (?:accepted|recogni[sz]ed|known)|"
+    r"has been (?:shown|proven)|have been (?:shown|proven)|(?:scholars|experts|economists|researchers) (?:argue|agree|believe|have)|"
+    r"according to)\b", re.I)
+CITE_ANY = re.compile(r"\((?=[^()]*\b(?:19|20)\d{2})[^()]*\)|\[\d+[^\]]*\]|\b(?:19|20)\d{2}\b")
+OPENER_FILL = {"moreover", "furthermore", "additionally", "however", "therefore", "thus", "consequently"}
+
+
+def norm_key(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def initials(name):
+    words = [w for w in re.findall(r"[A-Za-z]+", name) if w.lower() not in ("and", "of", "the", "for", "&")]
+    return "".join(w[0] for w in words).upper()
+
+
+def parse_reference_keys(ref_texts):
+    keys = []
+    for t in ref_texts:
+        m = re.search(r"\(((?:19|20)\d{2}[a-z]?)\)", t)
+        year = m.group(1)[:4] if m else None
+        lead = t.split("(")[0]
+        first = re.match(r"\s*([A-Z][\w'’\-]+)", t)
+        names = {first.group(1).lower()} if first else set()
+        org = re.match(r"\s*([A-Z][^.(]+?)\.\s*$", lead.strip()) or re.match(r"\s*([A-Z][^.(]+)\.", lead)
+        if org and "," not in org.group(1):
+            names.add(initials(org.group(1)).lower())
+        keys.append((names, year, t))
+    return keys
+
+
+def parse_text_citations(text):
+    out = []
+    for m in CIT_PAREN.finditer(text):
+        inner = m.group(0)[1:-1]
+        for part in re.split(r";", inner):
+            mm = re.search(r"([A-Z][\w'’\-]+)(?:\s+(?:and|&)\s+[A-Z][\w'’\-]+|\s+et al\.?)?,?\s*((?:19|20)\d{2})", part)
+            if mm:
+                out.append((mm.group(1).lower(), mm.group(2), mm.group(0)))
+    for m in CIT_NARR.finditer(text):
+        mm = re.match(r"([A-Z][\w'’\-]+)", m.group(0))
+        yy = re.search(r"((?:19|20)\d{2})", m.group(0))
+        if mm and yy:
+            out.append((mm.group(1).lower(), yy.group(1), m.group(0)))
+    return out
+
+
+# ----------------------------------------------------------------------------------------------
+# Result records
+# ----------------------------------------------------------------------------------------------
+@dataclass
+class Edit:
+    id: int
+    section: str
+    para: int
+    sent: int
+    kind: str
+    label: str
+    before: str
+    after: str
+    sentence_before: str
+    sentence_after: str = ""
+    status: str = "Applied"
+    reason: str = ""
+    sim: float | None = None
+    nli: float | None = None
+    review: str = "No"
+
+
+@dataclass
+class Flag:
+    section: str
+    para: int
+    kind: str
+    severity: str
+    excerpt: str
+    suggestion: str
+
+
+# ----------------------------------------------------------------------------------------------
+# Main engine
+# ----------------------------------------------------------------------------------------------
+class SentenceJob:
+    __slots__ = ("pi", "si", "span", "orig", "cur", "edits", "lt_open", "cand_model", "final", "model_edit", "deleted")
+
+    def __init__(self, pi, si, span, orig):
+        self.pi, self.si, self.span, self.orig = pi, si, span, orig
+        self.cur = orig
+        self.edits = []
+        self.lt_open = []
+        self.cand_model = None
+        self.final = orig
+        self.model_edit = None
+        self.deleted = False
+
+
+def word_change_ratio(a, b):
+    wa, wb = a.split(), b.split()
+    return 1 - difflib.SequenceMatcher(None, wa, wb, autojunk=False).ratio()
+
+COUNT_KINDS = ("body", "short", "heading", "caption")
+META_OPEN = re.compile(r"^(This (?:section|report|paper|essay|assignment|study|chapter|part)|In this (?:section|report|paper|essay)|"
+                       r"The following|As (?:discussed|mentioned|stated|noted|outlined) (?:above|earlier|previously)|"
+                       r"In (?:summary|conclusion|short|brief),?)\b", re.I)
+ESSENTIAL = (CIT_PAREN, CIT_NARR, CIT_NUM, MONEY, PERCENT, EQUATION, PLAIN_NUM)
+
+
+def assemble_paragraph(txt, js):
+    """Rebuild a paragraph from its sentences, dropping deleted ones together with their separator."""
+    js = sorted(js, key=lambda x: x.span[0])
+    res = [txt[:js[0].span[0]]]
+    pieces = []
+    for k, j in enumerate(js):
+        sep = txt[j.span[1]: js[k + 1].span[0]] if k + 1 < len(js) else txt[j.span[1]:]
+        pieces.append((j.final, sep, j.deleted))
+    for k, (fin, sep, dele) in enumerate(pieces):
+        if not dele:
+            res.append(fin)
+            res.append(sep)
+        elif not any(not d for _, _, d in pieces[k + 1:]):
+            res[-1] = sep
+    return "".join(res)
+
+
+def plan_trim(doc, jobs, cfg, edits, new_id):
+    """If the document is above the allowed word range, drop the lowest-value sentences (never ones that carry a
+    citation, number, equation or currency amount; never a paragraph's first sentence; every paragraph keeps >= 2
+    sentences).  Every removal is logged and needs author review."""
+    upper = int(round(cfg.word_limit * (1 + cfg.word_tolerance)))
+    lower = int(round(cfg.word_limit * (1 - cfg.word_tolerance)))
+    by_par = defaultdict(list)
+    for j in jobs:
+        by_par[j.pi].append(j)
+    pmap = {p.idx: p for p in doc.paras}
+    my_before = sum(len(p.text.split()) for p in doc.paras if p.kind in COUNT_KINDS)
+    offset = (cfg.platform_word_count - my_before) if cfg.platform_word_count else cfg.word_count_offset
+    pw = {p.idx: len(p.text.split()) for p in doc.paras if p.kind in COUNT_KINDS}
+    for pi, js in by_par.items():
+        pw[pi] = len(assemble_paragraph(pmap[pi].text, js).split())
+    total = sum(pw.values()) + offset
+    info = dict(before=total, after=total, trimmed=0, offset=offset, lower=lower, upper=upper, removed=Counter(), note="")
+    if total < lower:
+        info["note"] = "Below the allowed range by %d words - content must be ADDED by the author." % (lower - total)
+        return info
+    if total <= upper or not cfg.trim_to_limit:
+        info["note"] = "Within range." if total <= upper else "Above range; trimming is switched off."
+        return info
+    aim = min(upper, int(cfg.word_limit * 1.05))
+    need = total - aim
+
+    cand = [j for js in by_par.values() for j in js if len(j.final.split()) >= 8]
+    texts = [j.final for j in cand]
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        X = TfidfVectorizer(stop_words="english", sublinear_tf=True).fit_transform(texts)
+        sim = (X @ X.T).toarray()
+        for i in range(len(texts)):
+            sim[i, i] = 0.0
+        nov = 1.0 - sim.max(axis=1)
+    except Exception:
+        nov = [0.5] * len(texts)
+    score = {}
+    for j, nv in zip(cand, nov):
+        low = j.final.lower()
+        buzz = sum(1 for b in BUZZ if b in low)
+        meta = 1 if META_OPEN.search(j.final.strip()) else 0
+        proper = len(re.findall(r"\b[A-Z][a-z]+\b", j.final)) - 1
+        score[id(j)] = 4.0 * float(nv) + (1.0 if proper >= 2 else 0.0) - 3.0 * buzz - 2.0 * meta - min(len(j.final.split()), 60) / 30.0
+    removed_per = Counter()
+    remaining = {pi: len(js) for pi, js in by_par.items()}
+    for rnd, (allow_last, per_par) in enumerate([(False, 1), (True, 2), (True, 3)]):
+        if need <= 0:
+            break
+        pool = []
+        for j in cand:
+            if j.deleted:
+                continue
+            first = j is min(by_par[j.pi], key=lambda x: x.span[0])
+            last = j is max(by_par[j.pi], key=lambda x: x.span[0])
+            if first or (last and not allow_last):
+                continue
+            if any(rx.search(j.final) for rx in ESSENTIAL):
+                continue
+            if rnd == 0 and remaining[j.pi] < 3:
+                continue
+            pool.append(j)
+        for j in sorted(pool, key=lambda x: score[id(x)]):
+            if need <= 0:
+                break
+            if removed_per[j.pi] >= per_par or remaining[j.pi] <= 2:
+                continue
+            n = len(j.final.split())
+            j.deleted = True
+            removed_per[j.pi] += 1
+            remaining[j.pi] -= 1
+            need -= n
+            info["trimmed"] += n
+            info["removed"].update(protected_items(j.final, cfg.glossary))
+            ed = Edit(new_id(), pmap[j.pi].section, j.pi, j.si, "Trim (word count)",
+                      "Removed low-value sentence to meet the word limit", j.final, "", j.orig, "", "Applied", "", None, None, "Yes")
+            edits.append(ed)
+            j.final = ""
+    info["after"] = total - info["trimmed"]
+    info["note"] = ("Trimmed %d words (review each removal in the Changes sheet)." % info["trimmed"]) if (need <= 0 or info["after"] <= upper) else (
+        "Trimmed %d words but still %d words above the target; the rest needs manual cutting by the author." % (info["trimmed"], need))
+    return info
+
+
+def compute_compliance(doc, cfg, trim, ref_rows, ref_note):
+    now = datetime.date.today().year
+    rows, refs_sheet, spots = [], [], []
+    ptxt = {p.idx: visible_text(p.el) for p in doc.paras}
+    words = sum(len(ptxt[p.idx].split()) for p in doc.paras if p.kind in COUNT_KINDS) + trim["offset"]
+    ok = trim["lower"] <= words <= trim["upper"]
+    rows.append(("Body word count", "%d - %d" % (trim["lower"], trim["upper"]), words, "PASS" if ok else "FAIL",
+                 "Before: %d. %s" % (trim["before"], trim["note"])))
+    ref_paras = [p for p in doc.paras if p.kind == "reference" and len(p.text.split()) > 4]
+    rows.append(("Bibliography entries", "info", len(ref_paras), "INFO", ""))
+    cited = {}
+    for p in doc.paras:
+        if p.kind in ("body", "caption", "short") and not p.in_table:
+            for key, yr, raw in parse_text_citations(ptxt[p.idx]):
+                cited.setdefault((key, yr), (raw, p.idx))
+    rows.append(("Distinct in-text citations", ">= %d" % cfg.min_citations, len(cited),
+                 "PASS" if len(cited) >= cfg.min_citations else "FAIL",
+                 "" if len(cited) >= cfg.min_citations else
+                 "%d more needed. Cite uncited bibliography entries where they genuinely support a claim (Citation Spots sheet)." % (cfg.min_citations - len(cited))))
+    rk = parse_reference_keys([p.text for p in ref_paras])
+    missing = [raw for (k, y), (raw, pi) in cited.items() if not any(k in names and y == yy for names, yy, _ in rk)]
+    rows.append(("In-text citations with no reference entry", "0", len(missing), "PASS" if not missing else "FAIL",
+                 "; ".join(missing[:6])))
+    uncited = [(names, y, t) for names, y, t in rk if not any(k in names and y == yy for (k, yy) in cited)]
+    rows.append(("Bibliography entries never cited in the text", "0", len(uncited), "PASS" if not uncited else "WARN",
+                 "Cite them in the text or remove them."))
+    old = [t for names, y, t in rk if y and int(y) < now - cfg.max_ref_age_years]
+    rows.append(("References older than %d years" % cfg.max_ref_age_years, "0", len(old), "PASS" if not old else "WARN",
+                 "; ".join(o[:50] for o in old[:4])))
+    verified_n = None
+    if ref_rows is not None and not ref_note:
+        uniq = {r["doi"] for r in ref_rows if r["status"].startswith("Verified") and r["doi"]}
+        verified_n = len(uniq)
+        rows.append(("Unique verified sources (Crossref)", ">= %d" % cfg.min_verified_sources, verified_n,
+                     "PASS" if verified_n >= cfg.min_verified_sources else "FAIL",
+                     "Not found on Crossref does not always mean fake (reports, web pages, preprints), but your platform counts only verifiable ones. "
+                     "Replace unverified entries with real sources (References sheet lists real candidates)."))
+        for r in ref_rows:
+            sug = r["suggestions"] + [None] * 3
+            refs_sheet.append([r["n"], r["text"], r["status"], r["matched_title"], r["doi"], r["score"], r["year"],
+                               "older than %d yrs" % cfg.max_ref_age_years if r["old"] else ""] +
+                              [("%s - %s (%s) doi:%s" % (x["title"], x["authors"], x["year"], x["doi"])) if x else "" for x in sug[:3]])
+    else:
+        rows.append(("Unique verified sources (Crossref)", ">= %d" % cfg.min_verified_sources, "not checked", "SKIPPED",
+                     ref_note or "Reference check is switched off."))
+    # where could an uncited reference be cited?  (suggestions only - author decides)
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        sents = []
+        for p in doc.paras:
+            if p.kind == "body":
+                for s0, e0 in split_sentences(ptxt[p.idx]):
+                    st = ptxt[p.idx][s0:e0]
+                    if len(st.split()) >= 10 and not CIT_PAREN.search(st) and not CIT_NARR.search(st):
+                        sents.append((p.idx, p.section, st))
+    except Exception:
+        sents = []
+    if sents and uncited:
+        try:
+            try:
+                from . import refine_refs as RR
+            except ImportError:
+                import refine_refs as RR
+            from sklearn.feature_extraction.text import TfidfVectorizer
+            titles = [RR.parse_ref(t)["title"] for _, _, t in uncited]
+            vec = TfidfVectorizer(stop_words="english", sublinear_tf=True).fit([s[2] for s in sents] + titles)
+            S, T = vec.transform([s[2] for s in sents]), vec.transform(titles)
+            M = (T @ S.T).toarray()
+            for k, (names, y, t) in enumerate(uncited):
+                j = int(M[k].argmax())
+                if M[k][j] > 0.05:
+                    nm = sorted(names)[0].title() if names else ""
+                    spots.append([t[:110], "(%s, %s)" % (nm, y), sents[j][1], sents[j][0], sents[j][2][:220], round(float(M[k][j]), 2)])
+        except Exception:
+            pass
+    return dict(rows=rows, refs=refs_sheet, spots=spots, words=words, cited=len(cited), verified=verified_n,
+                bib=len(ref_paras))
+
+
+def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
+    cfg = cfg or Config()
+    os.makedirs(out_dir, exist_ok=True)
+    backends = backends or Backends(cfg, log)
+    gl = cfg.glossary
+    Docx.min_body_words = cfg.min_body_words
+    doc = Docx(in_path)
+    base = os.path.splitext(os.path.basename(in_path))[0]
+    edits, flags, ids = [], [], [0]
+
+    def new_id():
+        ids[0] += 1
+        return ids[0]
+
+    body = [p for p in doc.paras if p.kind == "body" or (cfg.edit_tables and p.kind == "table" and not p.complex
+                                                         and len(p.text.split()) >= cfg.min_body_words)]
+    variant = cfg.english if cfg.english in ("UK", "US") else detect_variant(
+        [p.text for p in doc.paras if p.kind not in ("reference", "toc", "table", "markdown")])[0]
+    ctx = {"variant": variant}
+
+    # --------------------------- Phase A: rules + grammar tool -------------------------------
+    jobs = []
+    for p in body:
+        for si, (s, e) in enumerate(split_sentences(p.text)):
+            jobs.append(SentenceJob(p.idx, si, (s, e), p.text[s:e]))
+    para_by_idx = {p.idx: p for p in doc.paras}
+    word_freq = Counter(w.lower() for p in doc.paras if p.kind in ("body", "heading") for w in WORD.findall(p.text))
+
+    for job in jobs:
+        sec = para_by_idx[job.pi].section
+        for group, fn in RULES:
+            cur_matches = sorted(fn(job.cur, cfg, ctx), key=lambda m: m[0], reverse=True)
+            spans = protected_spans(job.cur, gl)
+            taken = []
+            for st, en, rep, label in cur_matches:
+                if any(st < b and en > a for a, b in taken):
+                    continue
+                if label not in ("Broken hyphen", "Double space", "Space before punctuation",
+                                 "Missing space after punctuation") and overlaps(st, en, spans):
+                    continue
+                cand = _apply_one(job.cur, st, en, rep)
+                ok, why = cheap_gate(job.cur, cand, gl)
+                ed = Edit(new_id(), sec, job.pi, job.si, group, label, job.cur[st:en], rep, job.orig)
+                if ok:
+                    job.cur = cand
+                    taken.append((st, en))
+                else:
+                    ed.status, ed.reason = "Rolled back", why
+                job.edits.append(ed)
+        # LanguageTool (grammar / typos)
+        if backends.lt is not None and cfg.intensity != "light":
+            ms = backends.lt_matches(job.cur)
+            spans = protected_spans(job.cur, gl)
+            for m in sorted([m for m in ms if m["offset"] is not None], key=lambda m: m["offset"], reverse=True):
+                a, b = m["offset"], m["offset"] + (m["length"] or 0)
+                word = job.cur[a:b]
+                cat = str(m["cat"]).upper()
+                rid = m["rule"]
+                if not m["repl"] or any(x in cat for x in ("TYPOGRAPHY", "STYLE", "PUNCTUATION")) and "COMMA" not in rid:
+                    if m["repl"] is not None:
+                        job.lt_open.append((word, m["msg"]))
+                    continue
+                if rid in ("EN_QUOTES", "WHITESPACE_RULE", "DASH_RULE", "PUNCTUATION_PARAGRAPH_END", "UPPERCASE_SENTENCE_START"):
+                    continue
+                if overlaps(a, b, spans):
+                    continue
+                rep = m["repl"][0]
+                is_typo = "TYPOS" in cat or "MORFOLOGIK" in rid.upper() or "SPELL" in rid.upper()
+                if is_typo:
+                    if (re.search(r"\s", rep) or word[:1].isupper() or any(c.isdigit() for c in word) or word_freq[word.lower()] >= 2
+                            or difflib.SequenceMatcher(None, word.lower(), rep.lower()).ratio() < 0.75):
+                        job.lt_open.append((word, "possible spelling: %s -> %s" % (word, rep)))
+                        continue
+                cand = job.cur[:a] + rep + job.cur[b:]
+                ok, why = cheap_gate(job.cur, cand, gl)
+                ed = Edit(new_id(), sec, job.pi, job.si, "Grammar / spelling (LanguageTool)",
+                          (m["msg"] or rid)[:60], word, rep, job.orig)
+                if ok:
+                    job.cur = cand
+                else:
+                    ed.status, ed.reason = "Rolled back", why
+                job.edits.append(ed)
+
+    # --------------------------- Phase B: model rewrite (targeted) -----------------------------
+    if backends.rw is not None and cfg.intensity != "light":
+        def wants(j):
+            if cfg.intensity == "strong":
+                return len(j.cur.split()) >= 8
+            return (bool(j.lt_open) or len(j.cur.split()) > cfg.long_sentence_words
+                    or any(e.status == "Rolled back" for e in j.edits))
+        sel = [j for j in jobs if wants(j)]
+        outs = backends.rewrite([j.cur for j in sel], "Fix grammatical errors in this sentence: ")
+        for j, o in zip(sel, outs):
+            if o and o.strip() != j.cur.strip():
+                j.cand_model = o
+        if cfg.intensity == "strong":
+            sel2 = [j for j in jobs if j.cand_model is None and len(j.cur.split()) >= 18]
+            outs2 = backends.rewrite([j.cur for j in sel2], "Make this sentence clearer and more concise without changing its meaning: ")
+            for j, o in zip(sel2, outs2):
+                if o and o.strip() != j.cur.strip():
+                    j.cand_model = o
+
+    # --------------------------- Phase C: meaning gates ---------------------------------------
+    pending = []        # (job, candidate, kind)
+    for j in jobs:
+        if j.cand_model is not None:
+            ok, why = cheap_gate(j.cur, j.cand_model, gl)
+            lr = len(j.cand_model.split()) / max(1, len(j.cur.split()))
+            wr = word_change_ratio(j.cur, j.cand_model)
+            sec = para_by_idx[j.pi].section
+            ed = Edit(new_id(), sec, j.pi, j.si, "Clarity / grammar (model)", "Model rewrite", j.cur, j.cand_model, j.orig)
+            if not ok:
+                ed.status, ed.reason = "Rolled back", why
+            elif abs(lr - 1) > cfg.max_length_change:
+                ed.status, ed.reason = "Rolled back", "length changed too much"
+            elif wr > cfg.max_word_change_ratio:
+                ed.status, ed.reason = "Rolled back", "too many words changed"
+            j.model_edit = ed
+            j.edits.append(ed)
+            if ed.status == "Applied":
+                pending.append((j, "model"))
+    sims = backends.similarity([j.cur for j, _ in pending], [j.cand_model for j, _ in pending])
+    ents = backends.entailment([j.cur for j, _ in pending], [j.cand_model for j, _ in pending])
+    for (j, _), sv, ev in zip(pending, sims, ents):
+        ed = j.model_edit
+        ed.sim, ed.nli = round(sv, 3), (None if ev is None else round(ev, 3))
+        if sv < cfg.sim_threshold_model:
+            ed.status, ed.reason = "Rolled back", "meaning similarity %.2f below %.2f" % (sv, cfg.sim_threshold_model)
+        elif ev is not None and ev < cfg.nli_threshold:
+            ed.status, ed.reason = "Rolled back", "entailment %.2f below %.2f" % (ev, cfg.nli_threshold)
+        else:
+            j.cur = j.cand_model
+
+    # final whole-sentence sanity check vs the ORIGINAL sentence (catches combined drift)
+    changed = [j for j in jobs if j.cur != j.orig]
+    fs = backends.similarity([j.orig for j in changed], [j.cur for j in changed])
+    for j, sv in zip(changed, fs):
+        thr = cfg.sim_threshold_model if j.model_edit is not None and j.model_edit.status == "Applied" else cfg.sim_threshold_rule
+        semantic = any(e.status == "Applied" and e.kind.startswith(("Grammar", "Clarity")) for e in j.edits)
+        if semantic and sv < thr and (len(j.orig.split()) > 6):
+            for ed in j.edits:
+                if ed.status == "Applied":
+                    ed.status, ed.reason = "Rolled back", "combined edits drifted (similarity %.2f)" % sv
+            j.cur = j.orig
+            continue
+        j.final = j.cur
+        for ed in j.edits:
+            ed.sentence_after = j.cur
+            if ed.sim is None:
+                ed.sim = round(sv, 3)
+            ed.review = "Yes" if (ed.status == "Applied" and (
+                ed.kind.startswith("Clarity") or (ed.kind.startswith("Grammar") and ed.sim is not None and ed.sim < 0.95)
+                or word_change_ratio(ed.sentence_before, j.cur) > cfg.substantial_ratio)) else "No"
+    for j in jobs:
+        if j.cur == j.orig:
+            j.final = j.orig
+    for j in jobs:
+        for ed in j.edits:
+            ed.sentence_after = j.final
+            if ed.status == "Rolled back":
+                ed.review = "No"
+    for j in jobs:
+        edits.extend(j.edits)
+
+    # --------------------------- Word-limit trimming -----------------------------------------
+    trim = plan_trim(doc, jobs, cfg, edits, new_id)
+
+    # --------------------------- Write back --------------------------------------------------
+    by_par = defaultdict(list)
+    for j in jobs:
+        by_par[j.pi].append(j)
+    changed_paras = 0
+    for pi, js in by_par.items():
+        p = para_by_idx[pi]
+        if write_paragraph_text(p.el, assemble_paragraph(p.text, js)):
+            changed_paras += 1
+
+    out_docx = os.path.join(out_dir, base + "_refined.docx")
+    new_xml = etree.tostring(doc.root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    with zipfile.ZipFile(out_docx, "w") as zout:
+        for zi in doc.zin.infolist():
+            data = new_xml if zi.filename == "word/document.xml" else doc.zin.read(zi.filename)
+            zout.writestr(zi, data)
+
+    # --------------------------- Flags --------------------------------------------------------
+    flags = build_flags(doc, jobs, cfg, backends, variant)
+
+    # --------------------------- Integrity + report -------------------------------------------
+    integrity = verify_integrity(in_path, out_docx, doc, cfg, trim["removed"])
+    ref_rows, ref_note = None, ""
+    ref_paras_txt = [p.text for p in doc.paras if p.kind == "reference" and len(p.text.split()) > 4]
+    if cfg.check_references and ref_paras_txt:
+        try:
+            try:
+                from . import refine_refs as RR
+            except ImportError:
+                import refine_refs as RR
+            log("  checking %d references on Crossref ..." % len(ref_paras_txt))
+            ref_rows, ref_note = RR.check_references(ref_paras_txt, cfg.crossref_email, cfg.max_ref_age_years, log)
+        except Exception as e:
+            ref_note = "Reference check could not run: %s" % str(e)[:100]
+    compliance = compute_compliance(doc, cfg, trim, ref_rows, ref_note)
+    meta = dict(base=base, variant=variant, changed_paras=changed_paras, body_paras=len(body),
+                backends=dict(backends.status), compliance=compliance, trim=trim)
+    xlsx = os.path.join(out_dir, base + "_refinement_report.xlsx")
+    stats = write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta)
+    audit = os.path.join(out_dir, base + "_audit_log.json")
+    with open(audit, "w", encoding="utf-8") as f:
+        json.dump(dict(stats=stats, config=asdict(cfg), backends=backends.status, integrity=integrity,
+                       edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags]), f, indent=1, default=str)
+    return dict(docx=out_docx, report=xlsx, audit=audit, stats=stats, integrity=integrity, edits=edits, flags=flags)
+
+
+# ----------------------------------------------------------------------------------------------
+def build_flags(doc, jobs, cfg, backends, variant):
+    flags = []
+    P = doc.paras
+    sec_of = {p.idx: p.section for p in P}
+
+    def add(pidx, kind, sev, excerpt, sugg):
+        flags.append(Flag(sec_of.get(pidx, ""), pidx, kind, sev, excerpt[:230], sugg))
+
+    # structural
+    for p in P:
+        t = p.text.strip()
+        if p.kind == "markdown":
+            add(p.idx, "Raw markdown table in text", "High", t[:120],
+                "Table is stored as plain text with | characters. Rebuild it as a real Word table (left unchanged to protect formatting).")
+        if p.kind == "caption":
+            if re.search(r"\.{3}\)?\s*$", t) or "..." in t:
+                add(p.idx, "Truncated caption", "Medium", t, "Caption text is cut off with '...'. Author to complete it.")
+            if re.match(r"^\s*(Table|Figure)\s*:", t, re.I):
+                add(p.idx, "Caption without number", "Low", t, "Add a number (e.g. 'Figure 2:') so it can be referenced.")
+        if p.kind == "body" and p.bold_first_run:
+            runs = p.el.findall(q("r"))
+            first = "".join(x.text or "" for x in runs[0].iter(q("t")))
+            if first and first.strip() and first.rstrip()[-1] not in ".:;?!" and len(first.split()) < 8:
+                add(p.idx, "Bold lead-in ends mid-sentence", "Low", first.strip() + " ...",
+                    "Formatting oddity: the bold run stops mid-phrase. Left as is (format must not change).")
+    # duplicates
+    seen, dup_pairs = {}, defaultdict(int)
+    for j in jobs:
+        k = norm_key(j.orig)
+        if len(j.orig.split()) < 8:
+            continue
+        if k in seen and seen[k] != j.pi:
+            dup_pairs[(seen[k], j.pi)] += 1
+        else:
+            seen.setdefault(k, j.pi)
+    for (a, b), n in dup_pairs.items():
+        add(b, "Repeated text", "Medium",
+            "%d sentence(s) repeat paragraph %d ('%s')" % (n, a, sec_of.get(a, "")),
+            "Same wording appears twice. Rewrite one occurrence or remove it (not auto-deleted to keep structure).")
+    # buzz / generic / unsupported claims / openers / long sentences
+    per_par = defaultdict(list)
+    for j in jobs:
+        per_par[j.pi].append(j)
+    for pi, js in per_par.items():
+        text = P[pi].text
+        low = text.lower()
+        hits = [b for b in BUZZ if b in low]
+        has_data = bool(re.search(r"\d", text)) or bool(CITE_ANY.search(text))
+        if len(hits) >= 3 or (len(hits) >= 2 and not has_data):
+            add(pi, "Generic / template wording", "High", text[:200],
+                "Buzzwords (%s) with no case-specific facts, figures or citations. Author should add real content or evidence; not rewritten to avoid inventing material." % ", ".join(hits[:4]))
+        for j in js:
+            if CLAIM_CUES.search(j.orig) and not CITE_ANY.search(j.orig):
+                add(pi, "Claim without citation", "Medium", j.orig, "Add a source or soften the claim.")
+            if len(j.orig.split()) > cfg.long_sentence_words + 5 and j.final == j.orig:
+                add(pi, "Very long sentence", "Low", j.orig, "Consider splitting into two sentences.")
+            for w, msg in j.lt_open:
+                add(pi, "Possible language issue", "Low", "%s  (%s)" % (j.orig, msg), "Review manually.")
+        starts = [re.match(r"\W*(\w+)", j.orig).group(1).lower() for j in js if re.match(r"\W*(\w+)", j.orig)]
+        run = 1
+        for a, b in zip(starts, starts[1:]):
+            run = run + 1 if a == b else 1
+            if run == 3:
+                add(pi, "Repetitive sentence openers", "Low", "Three sentences start with '%s'" % a,
+                    "Vary the opening words for readability.")
+        if sum(1 for s in starts if s in OPENER_FILL) >= 3:
+            add(pi, "Overused linking openers", "Low", text[:120], "Several sentences start with linking adverbs (However/Moreover...).")
+    # citation cross-check
+    refs = [p for p in P if p.kind == "reference" and len(p.text.split()) > 4]
+    if refs:
+        rk = parse_reference_keys([p.text for p in refs])
+        cited = []
+        for p in P:
+            if p.kind in ("body", "caption", "short") and not p.in_table:
+                for key, yr, raw in parse_text_citations(p.text):
+                    cited.append((key, yr, raw, p.idx))
+        for key, yr, raw, pi in cited:
+            if not any(key in names and yr == y for names, y, _ in rk):
+                add(pi, "Citation missing from reference list", "High", raw, "In-text citation has no matching reference entry.")
+        used = {(k, y) for k, y, _, _ in cited}
+        for names, y, t in rk:
+            if not any(k in names and y == yy for k, yy in used):
+                pidx = next(p.idx for p in refs if p.text == t)
+                add(pidx, "Reference never cited", "Medium", t[:120], "Listed in References but not cited in the text. Cite it or remove it.")
+    return flags
+
+
+# ----------------------------------------------------------------------------------------------
+def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None):
+    res = []
+    zo, zn = zipfile.ZipFile(orig_path), zipfile.ZipFile(new_path)
+    no, nn = zo.namelist(), zn.namelist()
+    res.append(("Package contents identical (file list)", no == nn, "%d parts" % len(no)))
+    other = [n for n in no if n != "word/document.xml"]
+    same = all(zo.read(n) == zn.read(n) for n in other)
+    res.append(("Styles, numbering, theme, headers/footers, images, settings byte-identical", same,
+                "%d parts compared" % len(other)))
+    sig_ok = blank_text_signature(zo.read("word/document.xml")) == blank_text_signature(zn.read("word/document.xml"))
+    res.append(("document.xml structure & run formatting identical (text blanked)", sig_ok,
+                "paragraphs, runs, rPr/pPr, tables, drawings, sections compared"))
+    ro, rn = etree.fromstring(zo.read("word/document.xml")), etree.fromstring(zn.read("word/document.xml"))
+    cnt = lambda r, t: sum(1 for _ in r.iter(q(t)))
+    for tag, nice in (("p", "Paragraphs"), ("r", "Runs"), ("tbl", "Tables"), ("drawing", "Images / drawings"), ("sectPr", "Sections")):
+        a, b = cnt(ro, tag), cnt(rn, tag)
+        res.append(("%s count unchanged" % nice, a == b, "%d -> %d" % (a, b)))
+    # protected content, whole document
+    to = [visible_text(p) for p in ro.iter(q("p"))]
+    tn = [visible_text(p) for p in rn.iter(q("p"))]
+    co, cn = Counter(), Counter()
+    for a, b in zip(to, tn):
+        co.update(protected_items(a, cfg.glossary))
+        cn.update(protected_items(b, cfg.glossary))
+    co = co - (deleted_items or Counter())      # items inside sentences removed on purpose (word limit)
+    tot = sum(co.values())
+    kept = sum((co & cn).values())
+    res.append(("Citations, numbers, currency, equations, quotes, acronyms preserved", co == cn,
+                "%d / %d protected items intact (%.1f%%)" % (kept, tot, 100.0 * kept / max(1, tot))))
+    locked_ok = True
+    kinds = {p.idx: p.kind for p in doc.paras}
+    for i, (a, b) in enumerate(zip(to, tn)):
+        if kinds.get(i) != "body" and a != b and not (cfg.edit_tables and kinds.get(i) == "table"):
+            locked_ok = False
+    res.append(("Headings, TOC, tables, captions, references untouched", locked_ok, "locked paragraphs compared"))
+    return [dict(check=c, passed=bool(ok), detail=d) for c, ok, d in res]
+
+
+# ----------------------------------------------------------------------------------------------
+def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    HEAD = PatternFill("solid", fgColor="1F3864")
+    GOOD, BAD, WARN = (PatternFill("solid", fgColor=c) for c in ("E2F0D9", "F8D7DA", "FFF2CC"))
+    wb = Workbook()
+
+    def sheet(ws, headers, rows, widths):
+        ws.append(headers)
+        for c in ws[1]:
+            c.font, c.fill = Font(bold=True, color="FFFFFF"), HEAD
+            c.alignment = Alignment(vertical="center", wrap_text=True)
+        for r in rows:
+            ws.append(r)
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        for row in ws.iter_rows(min_row=2):
+            for c in row:
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.freeze_panes = "A2"
+
+    applied = [e for e in edits if e.status == "Applied"]
+    rolled = [e for e in edits if e.status != "Applied"]
+    sims = [e.sim for e in applied if e.sim is not None]
+    changed_sent = len({(e.para, e.sent) for e in applied})
+    first_choice = len(edits)
+    gate_rate = 100.0 * len(applied) / first_choice if first_choice else 100.0
+    prot = next((i for i in integrity if i["check"].startswith("Citations")), None)
+    fmt_ok = all(i["passed"] for i in integrity)
+    in_words = sum(len(p.text.split()) for p in doc.paras if p.kind == "body")
+    stats = dict(file=os.path.basename(in_path), output=os.path.basename(out_docx), variant=meta["variant"],
+                 intensity=cfg.intensity, body_paragraphs=meta["body_paras"], sentences_checked=len(jobs),
+                 sentences_changed=changed_sent, edits_applied=len(applied), edits_rolled_back=len(rolled),
+                 edits_need_review=sum(1 for e in applied if e.review == "Yes"), flags=len(flags),
+                 flags_high=sum(1 for f in flags if f.severity == "High"),
+                 avg_similarity=round(sum(sims) / len(sims), 3) if sims else None,
+                 min_similarity=round(min(sims), 3) if sims else None,
+                 edit_gate_pass_pct=round(gate_rate, 1), format_integrity="PASS" if fmt_ok else "FAIL",
+                 protected_items=prot["detail"] if prot else "", body_words=in_words)
+    comp = meta.get("compliance") or {}
+    trim = meta.get("trim") or {}
+    stats.update(words_before=trim.get("before"), words_after=comp.get("words"), words_trimmed=trim.get("trimmed"),
+                 citations_distinct=comp.get("cited"), bibliography=comp.get("bib"), verified_sources=comp.get("verified"),
+                 compliance_fails=sum(1 for r in comp.get("rows", []) if r[3] == "FAIL"))
+
+    # Summary ----------------------------------------------------------------------------------
+    ws = wb.active
+    ws.title = "Summary"
+    rows = [
+        ("Document", stats["file"]), ("Refined file", stats["output"]),
+        ("Run date", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")),
+        ("English variant", meta["variant"] + (" (auto-detected)" if cfg.english == "auto" else "")),
+        ("Editing intensity", cfg.intensity), ("", ""),
+    ] + ([("WARNING", "No grammar engine (LanguageTool / model) was active in this run, so only spacing, repeated-word, "
+                      "filler and spelling-variant rules were applied. Most grammar errors were NOT fixed. "
+                      "Check COMPONENT STATUS below, fix the setup and run again.")]
+         if (cfg.intensity != "light" and not any(str(v).startswith("OK") for k, v in meta["backends"].items()
+                                                  if k in ("LanguageTool grammar", "grammar / clarity model"))) else []) + [
+        ("QUALITY CHECKS", ""),
+        ("Format & design identical to original", "PASS" if fmt_ok else "FAIL - see Integrity sheet"),
+        ("Protected items preserved (citations/numbers/equations/terms)", stats["protected_items"]),
+        ("Edits that passed every meaning check", "%d of %d proposed  (%.1f%%)" % (len(applied), first_choice, gate_rate)),
+        ("Edits rolled back by safety checks", len(rolled)),
+        ("Average meaning similarity of applied edits", stats["avg_similarity"]),
+        ("Lowest meaning similarity of an applied edit", stats["min_similarity"]),
+        ("Reviewer acceptance rate (fill 'Reviewer decision' on Changes sheet)",
+         '=IFERROR(COUNTIF(Changes!N:N,"Accept")/(COUNTIF(Changes!N:N,"Accept")+COUNTIF(Changes!N:N,"Reject")),"not reviewed yet")'),
+        ("", ""),
+        ("ASSIGNMENT RULES", ""),
+    ] + [(r[0], "%s  (need %s)  ->  %s" % (r[2], r[1], r[3])) for r in (meta.get("compliance") or {}).get("rows", [])
+         if r[3] in ("PASS", "FAIL", "WARN", "SKIPPED")] + [
+        ("", ""),
+        ("VOLUME", ""),
+        ("Body paragraphs checked", stats["body_paragraphs"]), ("Sentences checked", stats["sentences_checked"]),
+        ("Sentences changed", stats["sentences_changed"]), ("Edits applied", len(applied)),
+        ("Edits needing author review", stats["edits_need_review"]),
+        ("Items flagged for the author (not edited)", "%d  (%d high priority)" % (stats["flags"], stats["flags_high"])), ("", ""),
+        ("COMPONENT STATUS", ""),
+    ] + [(k, v) for k, v in meta["backends"].items()] + [
+        ("", ""), ("HOW TO READ THIS", ""),
+        ("Changes sheet", "Every edit, before / after, with similarity and a Reviewer decision column."),
+        ("By Section sheet", "Which section was improved and in what way."),
+        ("Flags sheet", "Problems the tool deliberately did NOT rewrite (needs author input / evidence)."),
+        ("Integrity sheet", "Proof the document structure and formatting did not change."),
+        ("Note", "This is an academic writing editor. It makes no promise about any AI-detection score."),
+    ]
+    for r in rows:
+        ws.append(list(r))
+    ws.column_dimensions["A"].width = 62
+    ws.column_dimensions["B"].width = 78
+    for row in ws.iter_rows():
+        for c in row:
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+        if row[0].value in ("QUALITY CHECKS", "ASSIGNMENT RULES", "VOLUME", "COMPONENT STATUS", "HOW TO READ THIS"):
+            for c in row:
+                c.font, c.fill = Font(bold=True, color="FFFFFF"), HEAD
+    for row in ws.iter_rows(min_row=1):
+        if row[0].value == "WARNING":
+            row[0].fill = row[1].fill = BAD
+        if row[0].value == "Format & design identical to original":
+            row[1].fill = GOOD if fmt_ok else BAD
+
+    # By Section -------------------------------------------------------------------------------
+    order, secs = [], {}
+    for p in doc.paras:
+        if p.kind == "empty":
+            continue
+        if p.section not in secs:
+            secs[p.section] = dict(total=0, checked=0, changed=set(), types=Counter(), applied=0, rolled=0, flags=0)
+            order.append(p.section)
+        secs[p.section]["total"] += 1
+        if p.kind == "body":
+            secs[p.section]["checked"] += 1
+    for e in edits:
+        s = secs.get(e.section)
+        if not s:
+            continue
+        if e.status == "Applied":
+            s["applied"] += 1
+            s["changed"].add(e.para)
+            s["types"][e.label if e.kind.startswith(("Spacing", "Filler", "Spelling")) else e.kind] += 1
+        else:
+            s["rolled"] += 1
+    for f in flags:
+        if f.section in secs:
+            secs[f.section]["flags"] += 1
+    rows = []
+    for name in order:
+        s = secs[name]
+        what = "; ".join("%s x%d" % (k, v) for k, v in s["types"].most_common()) or ("no change needed" if s["checked"] else "locked (not edited)")
+        rows.append([name, s["total"], s["checked"], len(s["changed"]), s["applied"], s["rolled"], s["flags"], what])
+    sheet(wb.create_sheet("By Section"),
+          ["Section", "Paragraphs", "Body paragraphs checked", "Paragraphs improved", "Edits applied", "Edits rolled back",
+           "Items flagged", "What was improved"], rows, [48, 11, 14, 13, 10, 10, 10, 70])
+
+    # Changes ----------------------------------------------------------------------------------
+    rows = []
+    for e in edits:
+        rows.append([e.id, e.section, e.para, e.kind, e.label, e.before, e.after, e.sentence_before, e.sentence_after,
+                     e.status, e.reason, e.sim, e.nli, "", e.review])
+    ws = wb.create_sheet("Changes")
+    sheet(ws, ["ID", "Section", "Paragraph #", "Type", "What", "Before (fragment)", "After (fragment)",
+               "Sentence before", "Sentence after", "Status", "Why rolled back", "Meaning similarity", "Entailment",
+               "Reviewer decision", "Author review required"], rows,
+          [6, 28, 9, 22, 24, 28, 28, 60, 60, 12, 30, 11, 11, 14, 12])
+    dv = DataValidation(type="list", formula1='"Accept,Reject,Edit"', allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add("N2:N%d" % (len(rows) + 50))
+    for row in ws.iter_rows(min_row=2):
+        row[9].fill = GOOD if row[9].value == "Applied" else BAD
+        if row[14].value == "Yes":
+            row[14].fill = WARN
+    ws.auto_filter.ref = ws.dimensions
+
+    # Flags ------------------------------------------------------------------------------------
+    sev = {"High": 0, "Medium": 1, "Low": 2}
+    rows = [[f.section, f.para, f.kind, f.severity, f.excerpt, f.suggestion]
+            for f in sorted(flags, key=lambda x: (sev[x.severity], x.para))]
+    ws = wb.create_sheet("Flags")
+    sheet(ws, ["Section", "Paragraph #", "Issue", "Priority", "Text", "Suggested action (author)"], rows,
+          [30, 9, 30, 9, 70, 70])
+    for row in ws.iter_rows(min_row=2):
+        row[3].fill = {"High": BAD, "Medium": WARN, "Low": GOOD}[row[3].value]
+    ws.auto_filter.ref = ws.dimensions
+
+    # Compliance / References / Citation spots --------------------------------------------------
+    comp = meta.get("compliance")
+    if comp:
+        ws = wb.create_sheet("Compliance")
+        sheet(ws, ["Rule", "Required", "Found", "Result", "What to do"], [list(r) for r in comp["rows"]], [46, 16, 14, 11, 100])
+        for row in ws.iter_rows(min_row=2):
+            row[3].fill = {"PASS": GOOD, "FAIL": BAD, "WARN": WARN}.get(row[3].value, PatternFill())
+        ws = wb.create_sheet("References")
+        sheet(ws, ["#", "Reference as written", "Crossref status", "Matched title", "DOI", "Match score", "Year", "Age",
+                   "Real replacement candidate 1", "Candidate 2", "Candidate 3"],
+              comp["refs"] or [["", "Reference check not run (see Compliance sheet).", "", "", "", "", "", "", "", "", ""]],
+              [5, 60, 22, 40, 26, 8, 7, 14, 50, 50, 50])
+        for row in ws.iter_rows(min_row=2):
+            v = str(row[2].value or "")
+            row[2].fill = GOOD if v.startswith("Verified") else (WARN if v.startswith("Probable") else BAD)
+        ws = wb.create_sheet("Citation Spots")
+        sheet(ws, ["Uncited reference", "Would be cited as", "Section", "Paragraph #", "Sentence that could carry it", "Match"],
+              comp["spots"] or [["Nothing to suggest", "", "", "", "", ""]], [45, 22, 30, 10, 90, 8])
+        ws.cell(row=ws.max_row + 2, column=1,
+                value="Suggestions only: add a citation only if the source truly supports that sentence.")
+
+    # Integrity --------------------------------------------------------------------------------
+    ws = wb.create_sheet("Integrity")
+    sheet(ws, ["Check", "Result", "Detail"], [[i["check"], "PASS" if i["passed"] else "FAIL", i["detail"]] for i in integrity],
+          [70, 10, 60])
+    for row in ws.iter_rows(min_row=2):
+        row[1].fill = GOOD if row[1].value == "PASS" else BAD
+
+    # Audit ------------------------------------------------------------------------------------
+    def sha(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            h.update(f.read())
+        return h.hexdigest()
+
+    try:
+        import importlib.metadata as md
+        ver = lambda n: md.version(n)
+    except Exception:
+        ver = lambda n: "?"
+    rows = [("Original file", os.path.basename(in_path)), ("Original SHA-256", sha(in_path)),
+            ("Refined file", os.path.basename(out_docx)), ("Refined SHA-256", sha(out_docx)),
+            ("Run timestamp", datetime.datetime.now().isoformat(timespec="seconds")),
+            ("Python", platform.python_version())]
+    for lib in ("lxml", "openpyxl", "sentence-transformers", "transformers", "torch", "language-tool-python", "scikit-learn"):
+        try:
+            rows.append((lib, ver(lib)))
+        except Exception:
+            rows.append((lib, "not installed"))
+    rows += [("Configuration", json.dumps(asdict(cfg), default=str)), ("", ""),
+             ("AI-use disclosure (template)",
+              "Language editing (spelling, grammar, wording clarity) was assisted by automated tools: rule-based checks, "
+              "LanguageTool and a transformer grammar model. All substantive content, citations, figures and conclusions "
+              "are the author's. Every change is listed in the accompanying revision report and was reviewed by the author."),
+             ("Author approval", "Name: ____________    Date: ____________    Signature: ____________")]
+    sheet(wb.create_sheet("Audit"), ["Item", "Value"], [list(r) for r in rows], [34, 120])
+    wb.save(xlsx)
+    return stats
+
+
+# ----------------------------------------------------------------------------------------------
+def refine_batch(files, out_dir, cfg=None, backends=None, log=print):
+    cfg = cfg or Config()
+    backends = backends or Backends(cfg, log).load()
+    results = []
+    for f in files:
+        log("Refining %s ..." % os.path.basename(f))
+        try:
+            results.append(refine_file(f, out_dir, cfg, backends, log))
+        except Exception as e:  # keep the batch going
+            log("  FAILED: %s" % e)
+            results.append(dict(error=str(e), stats=dict(file=os.path.basename(f), format_integrity="ERROR")))
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Batch summary"
+    cols = ["file", "intensity", "variant", "sentences_checked", "sentences_changed", "edits_applied",
+            "edits_rolled_back", "edits_need_review", "flags", "flags_high", "avg_similarity", "min_similarity",
+            "edit_gate_pass_pct", "words_before", "words_after", "citations_distinct", "verified_sources",
+            "compliance_fails", "format_integrity", "protected_items"]
+    ws.append(cols)
+    for c in ws[1]:
+        c.font, c.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3864")
+    for r in results:
+        ws.append([r["stats"].get(c) for c in cols])
+    for i, c in enumerate(cols, 1):
+        ws.column_dimensions[chr(64 + i)].width = 24 if i == 1 else 16
+    ws.column_dimensions["A"].width = 60
+    p = os.path.join(out_dir, "batch_summary.xlsx")
+    wb.save(p)
+    return results, p
+
+
+def acceptance_from_report(xlsx_path):
+    """After a human fills 'Reviewer decision' on the Changes sheet, measure real acceptance by edit type."""
+    from openpyxl import load_workbook
+    ws = load_workbook(xlsx_path, data_only=True)["Changes"]
+    rows = list(ws.iter_rows(min_row=2, values_only=True))
+    by = defaultdict(lambda: [0, 0])
+    for r in rows:
+        kind, status, dec = r[3], r[9], r[13]
+        if status == "Applied" and dec in ("Accept", "Reject", "Edit"):
+            by[kind][0 if dec == "Accept" else 1] += 1
+    out = {k: dict(accepted=a, rejected=b, acceptance_pct=round(100.0 * a / (a + b), 1)) for k, (a, b) in by.items() if a + b}
+    A = sum(v["accepted"] for v in out.values())
+    B = sum(v["rejected"] for v in out.values())
+    out["ALL"] = dict(accepted=A, rejected=B, acceptance_pct=round(100.0 * A / (A + B), 1) if A + B else None)
+    return out
+
+
+if __name__ == "__main__":
+    import sys
+    cfg = Config()
+    be = Backends(cfg).load()
+    res, summary = refine_batch(sys.argv[2:], sys.argv[1], cfg, be)
+    for r in res:
+        print(json.dumps(r["stats"], indent=1, default=str))

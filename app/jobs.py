@@ -1,0 +1,143 @@
+"""File-backed job store and a single background worker.
+
+The NLP models are not thread-safe and are heavy, so exactly one worker thread runs refinements in order.
+Job state is written to <data_dir>/jobs/<id>/job.json so it survives restarts.
+"""
+import json
+import os
+import queue
+import shutil
+import threading
+import time
+import traceback
+import uuid
+from datetime import datetime, timezone
+
+from engine.refine_engine import Config, refine_file
+
+_lock = threading.Lock()
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class JobStore:
+    def __init__(self, data_dir):
+        self.root = os.path.join(data_dir, "jobs")
+        os.makedirs(self.root, exist_ok=True)
+
+    def dir(self, job_id):
+        return os.path.join(self.root, job_id)
+
+    def save(self, job):
+        d = self.dir(job["id"])
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, "job.json.tmp")
+        with _lock, open(tmp, "w", encoding="utf-8") as f:
+            json.dump(job, f, indent=1, default=str)
+        os.replace(tmp, os.path.join(d, "job.json"))
+
+    def get(self, job_id):
+        if not job_id or not all(c in "0123456789abcdef-" for c in job_id):
+            return None
+        p = os.path.join(self.dir(job_id), "job.json")
+        if not os.path.exists(p):
+            return None
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+
+    def new_job_id(self):
+        return uuid.uuid4().hex
+
+    def prune(self, keep):
+        """Delete the oldest finished jobs beyond `keep`."""
+        ids = sorted(os.listdir(self.root), key=lambda i: os.path.getmtime(self.dir(i)))
+        for jid in ids[:-keep] if keep and len(ids) > keep else []:
+            job = self.get(jid)
+            if job and job["status"] in ("done", "failed"):
+                shutil.rmtree(self.dir(jid), ignore_errors=True)
+
+
+class Worker:
+    def __init__(self, store, backends):
+        self.store = store
+        self.backends = backends
+        self.q = queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True, name="refine-worker")
+
+    def start(self):
+        self.thread.start()
+        # re-queue jobs that were pending when the server last stopped
+        for jid in os.listdir(self.store.root):
+            job = self.store.get(jid)
+            if job and job["status"] in ("queued", "running"):
+                job["status"] = "queued"
+                self.store.save(job)
+                self.q.put(jid)
+
+    def submit(self, job_id):
+        self.q.put(job_id)
+
+    def queue_position(self):
+        return self.q.qsize()
+
+    def _run(self):
+        while True:
+            jid = self.q.get()
+            try:
+                self._process(jid)
+            except Exception:
+                job = self.store.get(jid) or {"id": jid}
+                job.update(status="failed", error="internal error", finished_at=_now())
+                self.store.save(job)
+                traceback.print_exc()
+            finally:
+                self.q.task_done()
+
+    def _process(self, jid):
+        job = self.store.get(jid)
+        if job is None:
+            return
+        job.update(status="running", started_at=_now())
+        self.store.save(job)
+        try:
+            overrides = job.get("options") or {}
+            cfg = Config(**overrides)
+            in_path = os.path.join(self.store.dir(jid), "input.docx")
+            out_dir = os.path.join(self.store.dir(jid), "output")
+            logs = []
+
+            def log(*a):
+                logs.append(" ".join(str(x) for x in a))
+                job["log"] = logs[-200:]
+
+            res = refine_file(in_path, out_dir, cfg, self.backends, log)
+            job["stats"] = res["stats"]
+            job["integrity"] = res["integrity"]
+            job["files"] = {
+                "docx": os.path.relpath(res["docx"], self.store.dir(jid)),
+                "report": os.path.relpath(res["report"], self.store.dir(jid)),
+                "audit": os.path.relpath(res["audit"], self.store.dir(jid)),
+            }
+            job.update(status="done", finished_at=_now())
+        except Exception as e:
+            job.update(status="failed", error=str(e)[:500], finished_at=_now())
+        self.store.save(job)
+
+
+def new_job(job_id, options, filename):
+    return {
+        "id": job_id,
+        "status": "queued",
+        "filename": filename,
+        "options": options,
+        "created_at": _now(),
+        "started_at": None,
+        "finished_at": None,
+        "error": None,
+        "stats": None,
+        "integrity": None,
+        "files": None,
+        "log": [],
+    }

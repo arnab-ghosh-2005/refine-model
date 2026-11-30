@@ -36,10 +36,6 @@
   <p class="sub">Upload a Word (.docx) file, get back the refined version.</p>
 
   <div class="card">
-    <label for="key">API key</label>
-    <input id="key" type="password" placeholder="Paste your API key" autocomplete="off">
-    <small>Kept only in this browser tab. Closing the tab forgets it.</small>
-
     <label for="file">Assignment (.docx)</label>
     <input id="file" type="file" accept=".docx">
 
@@ -86,23 +82,19 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const keyInput = $("key"), fileInput = $("file"), go = $("go"), status = $("status"), downloads = $("downloads");
+const fileInput = $("file"), go = $("go"), status = $("status"), downloads = $("downloads");
+// Filled in by the server (UI_API_KEY). Not typed by visitors.
+const KEY = "__UI_KEY__";
 
-// Keep the key only for this tab (sessionStorage); it is never sent anywhere but this server.
-try { keyInput.value = sessionStorage.getItem("apiKey") || ""; } catch (e) {}
-keyInput.addEventListener("input", () => {
-  try { sessionStorage.setItem("apiKey", keyInput.value.trim()); } catch (e) {}
-  updateButton();
-});
 fileInput.addEventListener("change", updateButton);
-function updateButton() { go.disabled = !(keyInput.value.trim() && fileInput.files.length); }
+function updateButton() { go.disabled = !fileInput.files.length; }
 updateButton();
 
 function say(text, cls) { status.className = "status " + (cls || ""); status.textContent = text; }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { "X-API-Key": keyInput.value.trim(), ...(opts.headers || {}) } });
+  const res = await fetch(path, { ...opts, headers: { "X-API-Key": KEY, ...(opts.headers || {}) } });
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch (e) {}

@@ -1071,6 +1071,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     # --------------------------- Phase B: model rewrite (targeted) -----------------------------
     if backends.rw is not None and cfg.intensity != "light":
         def wants(j):
+            if getattr(backends, "rewrite_all", False):   # Gemini mode: Gemini checks every sentence
+                return len(j.cur.split()) >= 3
             if cfg.intensity == "strong":
                 return len(j.cur.split()) >= 8
             return (bool(j.lt_open) or len(j.cur.split()) > cfg.long_sentence_words

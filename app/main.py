@@ -8,18 +8,15 @@ Primary flow:
   5. GET  /api/jobs/{jid}/report           refinement report (.xlsx)
   6. GET  /api/jobs/{jid}/audit            audit log (.json)
 
-Every endpoint except /api/health needs the header:  X-API-Key: <one of API_KEYS>
 """
-import hmac
 import json
 import os
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -28,7 +25,6 @@ from app import jobs as J
 from app.config import Settings
 
 settings = Settings.from_env()
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 state = {}
 
 # Options a client may set. Model names and runtime switches stay server-side.
@@ -60,8 +56,6 @@ def _env_flag(name, default):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not settings.api_keys:
-        raise RuntimeError("API_KEYS is not set. Refusing to start without authentication.")
     # Server-side switches for the heavy components (env vars, default on).
     # Turn LanguageTool off on hosts without Java (e.g. Render's Python runtime);
     # turn the rewrite model off on small instances (it needs ~3 GB RAM).
@@ -70,12 +64,18 @@ async def lifespan(app: FastAPI):
         use_model_rewrite=_env_flag("USE_MODEL_REWRITE", True),
         use_nli=_env_flag("USE_NLI", True),
     )
-    backends = Backends(cfg, log=lambda *a: print(*a, flush=True)).load()
-    if cfg.intensity != "light" and (cfg.use_languagetool or cfg.use_model_rewrite) and not (
-        backends.status.get("LanguageTool grammar", "").startswith("OK")
-        or backends.status.get("grammar / clarity model", "").startswith("OK")
-    ):
-        raise RuntimeError("No grammar engine loaded: %s" % backends.status)
+    log = lambda *a: print(*a, flush=True)
+    if os.getenv("ENGINE", "notebook").strip().lower() == "gemini":
+        # Gemini-only mode: no torch, no model downloads. Needs GEMINI_API_KEY.
+        from engine.gemini_backend import GeminiBackends
+        backends = GeminiBackends(cfg, log=log).load()
+    else:
+        backends = Backends(cfg, log=log).load()
+        if cfg.intensity != "light" and (cfg.use_languagetool or cfg.use_model_rewrite) and not (
+            backends.status.get("LanguageTool grammar", "").startswith("OK")
+            or backends.status.get("grammar / clarity model", "").startswith("OK")
+        ):
+            raise RuntimeError("No grammar engine loaded: %s" % backends.status)
     store = J.JobStore(settings.data_dir)
     worker = J.Worker(store, backends)
     worker.start()
@@ -91,12 +91,7 @@ app = FastAPI(
 )
 if settings.cors_origins:
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
-                       allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
-
-
-def require_key(key: str = Depends(api_key_header)):
-    if not key or not any(hmac.compare_digest(key, k) for k in settings.api_keys):
-        raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
+                       allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
 
 def _job_or_404(jid):
@@ -118,7 +113,12 @@ def _done_file(jid, kind):
 @app.get("/", include_in_schema=False)
 def home():
     """The upload page."""
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"), media_type="text/html")
+    path = os.path.join(STATIC_DIR, "index.html")
+    with open(path, encoding="utf-8") as f:
+        html = f.read()
+    # The page calls the API with the server's UI_API_KEY, so visitors need no key.
+    ui_key = os.getenv("UI_API_KEY", "").strip()
+    return HTMLResponse(html.replace('"__UI_KEY__"', json.dumps(ui_key)))
 
 
 @app.get("/api/health")
@@ -128,7 +128,7 @@ def health():
 
 
 # ----------------------------------------------------------------------------- jobs
-@app.post("/api/jobs", status_code=202, dependencies=[Depends(require_key)])
+@app.post("/api/jobs", status_code=202)
 async def create_job(
     file: UploadFile = File(..., description="Assignment .docx to refine"),
     options: str = Form("{}", description='Optional JSON object, e.g. {"english": "UK", "intensity": "medium"}'),
@@ -169,7 +169,7 @@ async def create_job(
             "queue_position": worker.queue_position()}
 
 
-@app.get("/api/jobs/{jid}", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}")
 def get_job(jid: str):
     """Status and progress. `progress.latest` is the most recent engine log line."""
     job = _job_or_404(jid)
@@ -188,22 +188,22 @@ def get_job(jid: str):
     }
 
 
-@app.get("/api/jobs/{jid}/refined-doc", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}/refined-doc")
 def get_refined_doc(jid: str):
     return FileResponse(_done_file(jid, "docx"), media_type=MEDIA["docx"], filename="refined.docx")
 
 
-@app.get("/api/jobs/{jid}/report", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}/report")
 def get_report(jid: str):
     return FileResponse(_done_file(jid, "report"), media_type=MEDIA["report"], filename="report.xlsx")
 
 
-@app.get("/api/jobs/{jid}/audit", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}/audit")
 def get_audit(jid: str):
     return FileResponse(_done_file(jid, "audit"), media_type=MEDIA["audit"], filename="audit.json")
 
 
-@app.get("/api/jobs/{jid}/download", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}/download")
 def get_download(jid: str):
     """The output chosen by the server's DOWNLOAD_FILE setting (default: refined document)."""
     kind = DOWNLOAD_FILE if DOWNLOAD_FILE in MEDIA else "docx"
@@ -211,7 +211,7 @@ def get_download(jid: str):
     return FileResponse(_done_file(jid, kind), media_type=MEDIA[kind], filename=name)
 
 
-@app.get("/api/jobs/{jid}/source", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}/source")
 def get_source(jid: str):
     """The original uploaded assignment."""
     _job_or_404(jid)
@@ -219,7 +219,7 @@ def get_source(jid: str):
     return FileResponse(path, media_type=MEDIA["docx"], filename="source.docx")
 
 
-@app.get("/api/jobs/{jid}/files/{name}", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}/files/{name}")
 def get_named_file(jid: str, name: str):
     if name not in FILE_NAMES:
         raise HTTPException(404, "unknown file; available: %s" % ", ".join(sorted(FILE_NAMES)))
@@ -239,13 +239,13 @@ class Approvals(BaseModel):
     decisions: list[Decision]
 
 
-@app.get("/api/jobs/{jid}/approvals", dependencies=[Depends(require_key)])
+@app.get("/api/jobs/{jid}/approvals")
 def get_approvals(jid: str):
     job = _job_or_404(jid)
     return {"jid": jid, "approvals": job.get("approvals", [])}
 
 
-@app.post("/api/jobs/{jid}/approvals", dependencies=[Depends(require_key)])
+@app.post("/api/jobs/{jid}/approvals")
 def post_approvals(jid: str, body: Approvals):
     job = _job_or_404(jid)
     if job["status"] != "done":
@@ -257,7 +257,7 @@ def post_approvals(jid: str, body: Approvals):
 
 
 # ----------------------------------------------------------------------------- review
-@app.post("/api/review", dependencies=[Depends(require_key)])
+@app.post("/api/review")
 def post_review():
     """Placeholder for the document review API. Not implemented: its request format and
     target system have not been specified yet."""

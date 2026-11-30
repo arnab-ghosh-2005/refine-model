@@ -23,7 +23,9 @@ from pydantic import BaseModel, Field
 from engine.refine_engine import Backends, Config
 from app import jobs as J
 from app.config import Settings
+from app.env import load_env
 
+load_env()   # reads service/.env if present; real environment variables take priority
 settings = Settings.from_env()
 state = {}
 
@@ -69,6 +71,10 @@ async def lifespan(app: FastAPI):
         # Gemini-only mode: no torch, no model downloads. Needs GEMINI_API_KEY.
         from engine.gemini_backend import GeminiBackends
         backends = GeminiBackends(cfg, log=log).load()
+    elif os.getenv("ENGINE", "llm").strip().lower() == "llm":
+        # External gateway (e.g. Claude Sonnet via proxy). Needs LLM_BASE_URL, LLM_API_KEY, LLM_MODEL.
+        from engine.llm_backend import LLMBackends
+        backends = LLMBackends(cfg, log=log).load()
     else:
         backends = Backends(cfg, log=log).load()
         if cfg.intensity != "light" and (cfg.use_languagetool or cfg.use_model_rewrite) and not (
@@ -77,7 +83,9 @@ async def lifespan(app: FastAPI):
         ):
             raise RuntimeError("No grammar engine loaded: %s" % backends.status)
     store = J.JobStore(settings.data_dir)
-    worker = J.Worker(store, backends)
+    # Jobs run in parallel threads that share the loaded models (one copy in RAM).
+    # Raise MAX_CONCURRENT_JOBS only if memory allows; each running job adds working memory.
+    worker = J.Worker(store, backends, concurrency=int(os.getenv("MAX_CONCURRENT_JOBS", "2")))
     worker.start()
     state.update(store=store, worker=worker, backends=backends)
     yield
@@ -116,9 +124,7 @@ def home():
     path = os.path.join(STATIC_DIR, "index.html")
     with open(path, encoding="utf-8") as f:
         html = f.read()
-    # The page calls the API with the server's UI_API_KEY, so visitors need no key.
-    ui_key = os.getenv("UI_API_KEY", "").strip()
-    return HTMLResponse(html.replace('"__UI_KEY__"', json.dumps(ui_key)))
+    return HTMLResponse(html)
 
 
 @app.get("/api/health")

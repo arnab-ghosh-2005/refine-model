@@ -16,6 +16,9 @@ import urllib.error
 import urllib.request
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
+# Rewrite requests carry this many consecutive sentences at most (one paragraph in practice).
+GROUP_MAX_SENTENCES = 12
+GROUP_MAX_WORDS = 300
 
 
 class GeminiBackends:
@@ -82,26 +85,68 @@ class GeminiBackends:
 
     # ------------------------------------------------------------------ grammar / clarity
     def rewrite(self, sentences, prompt):
-        """`prompt` is the engine's instruction prefix. Each sentence is corrected separately
-        and returned as one string, with no added content."""
-        out = []
-        for s in sentences:
-            instruction = prompt.strip().rstrip(":")
-            q = (
-                "You are editing one sentence from an academic assignment.\n"
-                "Task: %s.\n"
-                "Rules: keep the same meaning, facts, numbers, names, citations, quotes, and technical terms. "
-                "Do not add or remove claims. Keep the same language variant (UK or US spelling). "
-                "If the sentence is already fine, return it unchanged.\n"
-                "Return only the edited sentence, nothing else.\n\n"
-                "Sentence: %s" % (instruction, s))
-            try:
-                res = self._call(q)
-            except RuntimeError as e:
-                self.log("  Gemini rewrite skipped one sentence: %s" % str(e)[:120])
-                res = None
-            out.append(res.strip().strip('"') if res else None)
+        """`prompt` is the engine's instruction prefix. Consecutive sentences (normally one
+        paragraph) are sent in one request, cutting API calls. If a grouped reply is not a list
+        of the same length, those sentences are sent one at a time instead."""
+        instruction = prompt.strip().rstrip(":")
+        out = [None] * len(sentences)
+        for idxs in self._groups(sentences):
+            group = [sentences[i] for i in idxs]
+            res = self._rewrite_group(group, instruction) if len(group) > 1 else None
+            if res is None:
+                res = [self._rewrite_one(s, instruction) for s in group]
+            for i, r in zip(idxs, res):
+                out[i] = r
         return out
+
+    def _groups(self, sentences):
+        groups, cur, words = [], [], 0
+        for i, s in enumerate(sentences):
+            n = len(s.split())
+            if cur and (len(cur) >= GROUP_MAX_SENTENCES or words + n > GROUP_MAX_WORDS):
+                groups.append(cur)
+                cur, words = [], 0
+            cur.append(i)
+            words += n
+        if cur:
+            groups.append(cur)
+        return groups
+
+    _RULES = (
+        "Rules: keep the same meaning, facts, numbers, names, citations, quotes, and technical terms. "
+        "Do not add or remove claims. Keep the same language variant (UK or US spelling). "
+        "If a sentence is already fine, return it unchanged. Do not merge, split, or drop sentences.")
+
+    def _rewrite_one(self, s, instruction):
+        q = ("You are editing one sentence from an academic assignment.\n"
+             "Task: %s.\n%s\n"
+             "Return only the edited sentence, nothing else.\n\n"
+             "Sentence: %s" % (instruction, self._RULES, s))
+        try:
+            res = self._call(q)
+        except RuntimeError as e:
+            self.log("  Gemini rewrite skipped one sentence: %s" % str(e)[:120])
+            return None
+        return res.strip().strip('"') if res else None
+
+    def _rewrite_group(self, group, instruction):
+        """One request for several sentences. Returns None unless the reply matches in count."""
+        numbered = "\n".join("%d. %s" % (i + 1, s) for i, s in enumerate(group))
+        q = ("You are editing sentences from an academic assignment.\n"
+             "Task: %s.\n%s\n"
+             "Return JSON: {\"sentences\": [...]} with exactly %d strings, in the same order, "
+             "one per numbered input sentence.\n\n"
+             "Sentences:\n%s" % (instruction, self._RULES, len(group), numbered))
+        try:
+            res = self._json(q)
+        except RuntimeError as e:
+            self.log("  Gemini grouped rewrite failed, retrying one by one: %s" % str(e)[:120])
+            return None
+        items = res.get("sentences") if isinstance(res, dict) else None
+        if not isinstance(items, list) or len(items) != len(group) or not all(isinstance(x, str) for x in items):
+            self.log("  Gemini grouped reply mismatched, retrying one by one")
+            return None
+        return [x.strip() or None for x in items]
 
     # ------------------------------------------------------------------ meaning
     def similarity(self, A, B):

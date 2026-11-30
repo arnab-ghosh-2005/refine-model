@@ -1,0 +1,8 @@
+# Lightweight install for ENGINE=llm (Claude via gateway). No torch, no transformers, no Java.
+fastapi==0.115.6
+uvicorn==0.32.1
+python-multipart==0.0.20
+python-docx==1.1.2
+lxml==5.3.0
+openpyxl==3.1.5
+pandas==2.2.3

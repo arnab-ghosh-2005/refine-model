@@ -94,7 +94,7 @@ function say(text, cls) { status.className = "status " + (cls || ""); status.tex
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { "X-API-Key": KEY, ...(opts.headers || {}) } });
+  const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}) } });
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch (e) {}

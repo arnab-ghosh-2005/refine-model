@@ -106,6 +106,20 @@ STRENGTH_WORDS = {
     "triple", "first", "second", "third", "highest", "lowest", "smallest", "largest", "costliest",
 }
 WORD = re.compile(r"[A-Za-z][A-Za-z'’\-]*")
+_STOP = {"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is", "it",
+         "its", "of", "on", "or", "that", "the", "their", "this", "to", "was", "were", "which", "with", "be"}
+
+
+def _bow_cos(a, b):
+    """Cosine similarity of word counts (stop words removed). Plain Python, no ML library."""
+    ca = Counter(w for w in (x.lower() for x in WORD.findall(a or "")) if w not in _STOP)
+    cb = Counter(w for w in (x.lower() for x in WORD.findall(b or "")) if w not in _STOP)
+    if not ca or not cb:
+        return 0.0
+    dot = sum(v * cb.get(k, 0) for k, v in ca.items())
+    na = sum(v * v for v in ca.values()) ** 0.5
+    nb = sum(v * v for v in cb.values()) ** 0.5
+    return dot / (na * nb)
 
 
 CODE_TERMS = ["datetime", "psutil", "shutil", "subprocess", "pathlib", "numpy", "pandas", "matplotlib", "tkinter",
@@ -629,11 +643,7 @@ class Backends:
             ea = self.st.encode(A, convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
             eb = self.st.encode(B, convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
             return [float(x) for x in (ea * eb).sum(axis=1)]
-        from sklearn.feature_extraction.text import TfidfVectorizer
-        vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True)
-        vec.fit(A + B)
-        xa, xb = vec.transform(A), vec.transform(B)
-        return [float(xa[i].multiply(xb[i]).sum()) for i in range(len(A))]
+        return [_bow_cos(a, b) for a, b in zip(A, B)]
 
     def entailment(self, A, B):
         """min( P(A entails B), P(B entails A) ) for every pair; None when NLI is off."""
@@ -681,7 +691,7 @@ class Backends:
             enc = self.tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=256).to(self.device)
             with torch.no_grad():
                 gen = self.rw.generate(**enc, max_new_tokens=int(enc["input_ids"].shape[1] * 1.4) + 8,
-                                       num_beams=4, early_stopping=True)
+                                       num_beams=1)  # greedy: faster on CPU; was num_beams=4
             out.extend(self.tok.batch_decode(gen, skip_special_tokens=True))
         return [o.strip() for o in out]
 
@@ -850,15 +860,8 @@ def plan_trim(doc, jobs, cfg, edits, new_id):
 
     cand = [j for js in by_par.values() for j in js if len(j.final.split()) >= 8]
     texts = [j.final for j in cand]
-    try:
-        from sklearn.feature_extraction.text import TfidfVectorizer
-        X = TfidfVectorizer(stop_words="english", sublinear_tf=True).fit_transform(texts)
-        sim = (X @ X.T).toarray()
-        for i in range(len(texts)):
-            sim[i, i] = 0.0
-        nov = 1.0 - sim.max(axis=1)
-    except Exception:
-        nov = [0.5] * len(texts)
+    nov = [1.0 - max((_bow_cos(t, u) for k, u in enumerate(texts) if k != i), default=0.0)
+           for i, t in enumerate(texts)]
     score = {}
     for j, nv in zip(cand, nov):
         low = j.final.lower()
@@ -953,7 +956,6 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note):
                      ref_note or "Reference check is switched off."))
     # where could an uncited reference be cited?  (suggestions only - author decides)
     try:
-        from sklearn.feature_extraction.text import TfidfVectorizer
         sents = []
         for p in doc.paras:
             if p.kind == "body":
@@ -969,16 +971,12 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note):
                 from . import refine_refs as RR
             except ImportError:
                 import refine_refs as RR
-            from sklearn.feature_extraction.text import TfidfVectorizer
             titles = [RR.parse_ref(t)["title"] for _, _, t in uncited]
-            vec = TfidfVectorizer(stop_words="english", sublinear_tf=True).fit([s[2] for s in sents] + titles)
-            S, T = vec.transform([s[2] for s in sents]), vec.transform(titles)
-            M = (T @ S.T).toarray()
             for k, (names, y, t) in enumerate(uncited):
-                j = int(M[k].argmax())
-                if M[k][j] > 0.05:
+                score, j = max(((_bow_cos(titles[k], s[2]), i) for i, s in enumerate(sents)), default=(0.0, 0))
+                if score > 0.05:
                     nm = sorted(names)[0].title() if names else ""
-                    spots.append([t[:110], "(%s, %s)" % (nm, y), sents[j][1], sents[j][0], sents[j][2][:220], round(float(M[k][j]), 2)])
+                    spots.append([t[:110], "(%s, %s)" % (nm, y), sents[j][1], sents[j][0], sents[j][2][:220], round(float(score), 2)])
         except Exception:
             pass
     return dict(rows=rows, refs=refs_sheet, spots=spots, words=words, cited=len(cited), verified=verified_n,
@@ -990,7 +988,6 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     os.makedirs(out_dir, exist_ok=True)
     backends = backends or Backends(cfg, log)
     gl = cfg.glossary
-    Docx.min_body_words = cfg.min_body_words
     doc = Docx(in_path)
     base = os.path.splitext(os.path.basename(in_path))[0]
     edits, flags, ids = [], [], [0]

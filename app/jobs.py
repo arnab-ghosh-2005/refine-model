@@ -60,14 +60,16 @@ class JobStore:
 
 
 class Worker:
-    def __init__(self, store, backends):
+    def __init__(self, store, backends, concurrency=1):
         self.store = store
         self.backends = backends
         self.q = queue.Queue()
-        self.thread = threading.Thread(target=self._run, daemon=True, name="refine-worker")
+        self.threads = [threading.Thread(target=self._run, daemon=True, name="refine-worker-%d" % i)
+                        for i in range(max(1, concurrency))]
 
     def start(self):
-        self.thread.start()
+        for t in self.threads:
+            t.start()
         # re-queue jobs that were pending when the server last stopped
         for jid in os.listdir(self.store.root):
             job = self.store.get(jid)

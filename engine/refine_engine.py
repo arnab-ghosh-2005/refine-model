@@ -680,7 +680,7 @@ class Backends:
         return out
 
     # --- rewriting --------------------------------------------------------------------------
-    def rewrite(self, sentences, prompt):
+    def rewrite(self, sentences, prompt, sections=None):
         if self.rw is None or not sentences:
             return [None] * len(sentences)
         import torch
@@ -1075,13 +1075,15 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
             return (bool(j.lt_open) or len(j.cur.split()) > cfg.long_sentence_words
                     or any(e.status == "Rolled back" for e in j.edits))
         sel = [j for j in jobs if wants(j)]
-        outs = backends.rewrite([j.cur for j in sel], "Fix grammatical errors in this sentence: ")
+        outs = backends.rewrite([j.cur for j in sel], "Fix grammatical errors in this sentence: ",
+                                sections=[para_by_idx[j.pi].section for j in sel])
         for j, o in zip(sel, outs):
             if o and o.strip() != j.cur.strip():
                 j.cand_model = o
         if cfg.intensity == "strong":
             sel2 = [j for j in jobs if j.cand_model is None and len(j.cur.split()) >= 18]
-            outs2 = backends.rewrite([j.cur for j in sel2], "Make this sentence clearer and more concise without changing its meaning: ")
+            outs2 = backends.rewrite([j.cur for j in sel2], "Make this sentence clearer and more concise without changing its meaning: ",
+                                     sections=[para_by_idx[j.pi].section for j in sel2])
             for j, o in zip(sel2, outs2):
                 if o and o.strip() != j.cur.strip():
                     j.cand_model = o

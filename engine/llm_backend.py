@@ -79,17 +79,22 @@ class LLMBackends(GeminiBackends):
         req = urllib.request.Request(self.url, data=json.dumps(self._body(prompt)).encode("utf-8"),
                                      method="POST", headers=self._headers())
         last = None
+        t0 = time.time()
         for attempt in range(4):
             try:
                 with urllib.request.urlopen(req, timeout=120) as r:
-                    return self._extract(json.loads(r.read().decode("utf-8")))
+                    out = self._extract(json.loads(r.read().decode("utf-8")))
+                self.log("LLM %s ok in %.1fs (%d chars out)" % (self.model, time.time() - t0, len(out)))
+                return out
             except urllib.error.HTTPError as e:
                 last = e
+                self.log("LLM HTTP %d from gateway (attempt %d)" % (e.code, attempt + 1))
                 if e.code in (400, 401, 403, 404):
                     raise RuntimeError("LLM HTTP %d: %s" % (e.code, e.read()[:200]))
                 time.sleep(2 ** attempt)   # 429 / 5xx: back off and retry
             except (urllib.error.URLError, KeyError, IndexError, ValueError, TypeError) as e:
                 last = e
+                self.log("LLM request error (attempt %d): %s" % (attempt + 1, str(e)[:120]))
                 time.sleep(2 ** attempt)
         raise RuntimeError("LLM request failed after retries: %s" % last)
 

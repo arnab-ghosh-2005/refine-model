@@ -17,8 +17,8 @@ import urllib.request
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
 # Rewrite requests carry this many consecutive sentences at most (one paragraph in practice).
-GROUP_MAX_SENTENCES = 12
-GROUP_MAX_WORDS = 300
+GROUP_MAX_SENTENCES = 40
+GROUP_MAX_WORDS = 1500
 
 
 class GeminiBackends:
@@ -84,13 +84,14 @@ class GeminiBackends:
             return None
 
     # ------------------------------------------------------------------ grammar / clarity
-    def rewrite(self, sentences, prompt):
-        """`prompt` is the engine's instruction prefix. Consecutive sentences (normally one
-        paragraph) are sent in one request, cutting API calls. If a grouped reply is not a list
-        of the same length, those sentences are sent one at a time instead."""
+    def rewrite(self, sentences, prompt, sections=None):
+        """`prompt` is the engine's instruction prefix. Sentences from the same section are sent
+        together (up to GROUP_MAX_SENTENCES / GROUP_MAX_WORDS per request), so a section costs a
+        few API calls instead of one per sentence. If a grouped reply is not a list of the same
+        length, those sentences are sent one at a time instead."""
         instruction = prompt.strip().rstrip(":")
         out = [None] * len(sentences)
-        for idxs in self._groups(sentences):
+        for idxs in self._groups(sentences, sections):
             group = [sentences[i] for i in idxs]
             res = self._rewrite_group(group, instruction) if len(group) > 1 else None
             if res is None:
@@ -99,11 +100,12 @@ class GeminiBackends:
                 out[i] = r
         return out
 
-    def _groups(self, sentences):
+    def _groups(self, sentences, sections=None):
         groups, cur, words = [], [], 0
         for i, s in enumerate(sentences):
             n = len(s.split())
-            if cur and (len(cur) >= GROUP_MAX_SENTENCES or words + n > GROUP_MAX_WORDS):
+            new_section = sections is not None and cur and sections[i] != sections[cur[-1]]
+            if cur and (new_section or len(cur) >= GROUP_MAX_SENTENCES or words + n > GROUP_MAX_WORDS):
                 groups.append(cur)
                 cur, words = [], 0
             cur.append(i)

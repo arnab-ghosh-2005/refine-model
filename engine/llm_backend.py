@@ -16,11 +16,17 @@ Results are model judgments and can vary between runs.
 """
 import json
 import os
+import re
+import threading
 import time
 import urllib.error
 import urllib.request
 
 from engine.gemini_backend import GeminiBackends
+
+# Shared by all jobs: at most LLM_MAX_INFLIGHT gateway requests run at once.
+# Jobs still run in parallel; extra requests wait their turn instead of hitting 429/529.
+_INFLIGHT = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_MAX_INFLIGHT", "4"))))
 
 
 class LLMBackends(GeminiBackends):
@@ -44,7 +50,13 @@ class LLMBackends(GeminiBackends):
             self._call("Reply with the single word: ok")
             self.status["llm"] = "OK  (%s via %s)" % (self.model, self.protocol)
         except Exception as e:
-            raise RuntimeError("LLM gateway check failed: %s" % str(e)[:200])
+            msg = str(e)[:200]
+            # Wrong key, model or URL: stop. Gateway busy (5xx / 529) or network trouble: start anyway,
+            # and jobs retry on their own once the gateway recovers.
+            if re.search(r"LLM HTTP 4\d\d", msg):
+                raise RuntimeError("LLM gateway check failed: %s" % msg)
+            self.log("WARNING: LLM gateway not answering at startup (%s); starting anyway" % msg[:120])
+            self.status["llm"] = "UNVERIFIED  (gateway busy at startup; jobs will retry)"
         self.status["grammar / clarity model"] = "OK  (%s)" % self.model
         self.status["meaning similarity"] = "OK  (LLM judge %s)" % self.model
         self.status["NLI meaning check"] = "OK  (LLM judge %s)" % self.model
@@ -82,7 +94,7 @@ class LLMBackends(GeminiBackends):
         t0 = time.time()
         for attempt in range(4):
             try:
-                with urllib.request.urlopen(req, timeout=120) as r:
+                with _INFLIGHT, urllib.request.urlopen(req, timeout=120) as r:
                     out = self._extract(json.loads(r.read().decode("utf-8")))
                 self.log("LLM %s ok in %.1fs (%d chars out)" % (self.model, time.time() - t0, len(out)))
                 return out

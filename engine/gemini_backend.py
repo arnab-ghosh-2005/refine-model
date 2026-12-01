@@ -19,6 +19,8 @@ API_URL = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateCo
 # Rewrite requests carry this many consecutive sentences at most (one paragraph in practice).
 GROUP_MAX_SENTENCES = 40
 GROUP_MAX_WORDS = 1500
+JUDGE_BATCH = 20   # sentence pairs per meaning-check request
+REWRITE_WORKERS = 4  # sections rewritten at the same time
 
 
 class GeminiBackends:
@@ -91,13 +93,19 @@ class GeminiBackends:
         length, those sentences are sent one at a time instead."""
         instruction = prompt.strip().rstrip(":")
         out = [None] * len(sentences)
-        for idxs in self._groups(sentences, sections):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def run(idxs):
             group = [sentences[i] for i in idxs]
             res = self._rewrite_group(group, instruction) if len(group) > 1 else None
             if res is None:
                 res = [self._rewrite_one(s, instruction) for s in group]
-            for i, r in zip(idxs, res):
-                out[i] = r
+            return idxs, res
+
+        with ThreadPoolExecutor(max_workers=REWRITE_WORKERS) as pool:
+            for idxs, res in pool.map(run, self._groups(sentences, sections)):
+                for i, r in zip(idxs, res):
+                    out[i] = r
         return out
 
     def _groups(self, sentences, sections=None):
@@ -170,18 +178,34 @@ class GeminiBackends:
                            "an added or dropped claim scores low). Return JSON: {\"score\": <number>}.")
 
     def _judge(self, A, B, key, instruction):
-        out = []
-        for a, b in zip(A, B):
-            if not b:
-                out.append(0.0)
-                continue
-            q = "%s\n\nORIGINAL: %s\nCANDIDATE: %s" % (instruction, a, b)
+        """Scores each (A, B) pair. Pairs are sent in chunks of JUDGE_BATCH, one request per chunk."""
+        out = [0.0] * len(A)
+        todo = [i for i, b in enumerate(B) if b]
+        for start in range(0, len(todo), JUDGE_BATCH):
+            chunk = todo[start:start + JUDGE_BATCH]
+            pairs = "\n".join("%d. ORIGINAL: %s\n   CANDIDATE: %s" % (k + 1, A[i], B[i])
+                              for k, i in enumerate(chunk))
+            q = ("%s\n\nScore each numbered pair separately. Return JSON: {\"scores\": [..]} with exactly %d "
+                 "numbers, in order.\n\n%s" % (instruction, len(chunk), pairs))
+            scores = None
             try:
                 res = self._json(q) or {}
-                score = float(res.get("score", 0.0))
+                s = res.get("scores") if isinstance(res, dict) else None
+                if isinstance(s, list) and len(s) == len(chunk):
+                    scores = [float(x) for x in s]
             except (RuntimeError, TypeError, ValueError):
-                score = 0.0   # on failure, roll the edit back rather than apply it unchecked
-            out.append(max(0.0, min(1.0, score)))
+                scores = None
+            if scores is None:
+                # Reply did not match: score each pair on its own (same rubric as before).
+                scores = []
+                for i in chunk:
+                    try:
+                        res = self._json("%s\n\nORIGINAL: %s\nCANDIDATE: %s" % (instruction, A[i], B[i])) or {}
+                        scores.append(float(res.get("score", 0.0)))
+                    except (RuntimeError, TypeError, ValueError):
+                        scores.append(0.0)   # on failure, roll the edit back rather than apply it unchecked
+            for i, sc in zip(chunk, scores):
+                out[i] = max(0.0, min(1.0, sc))
         return out
 
     # ------------------------------------------------------------------ grammar tool (unused)

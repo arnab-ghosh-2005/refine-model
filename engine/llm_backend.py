@@ -48,7 +48,7 @@ class LLMBackends(GeminiBackends):
             raise RuntimeError("LLM_PROTOCOL must be 'anthropic' or 'openai'")
         try:
             self._call("Reply with the single word: ok")
-            self.status["llm"] = "OK  (%s via %s)" % (self.model, self.protocol)
+            self.status["AI engine"] = "OK"
         except Exception as e:
             msg = str(e)[:200]
             # Wrong key, model or URL: stop. Gateway busy (5xx / 529) or network trouble: start anyway,
@@ -56,11 +56,11 @@ class LLMBackends(GeminiBackends):
             if re.search(r"LLM HTTP 4\d\d", msg):
                 raise RuntimeError("LLM gateway check failed: %s" % msg)
             self.log("WARNING: LLM gateway not answering at startup (%s); starting anyway" % msg[:120])
-            self.status["llm"] = "UNVERIFIED  (gateway busy at startup; jobs will retry)"
-        self.status["grammar / clarity model"] = "OK  (%s)" % self.model
-        self.status["meaning similarity"] = "OK  (LLM judge %s)" % self.model
-        self.status["NLI meaning check"] = "OK  (LLM judge %s)" % self.model
-        self.status["LanguageTool grammar"] = "OFF (LLM mode)"
+            self.status["AI engine"] = "UNVERIFIED  (engine busy at startup; jobs will retry)"
+        self.status["grammar / clarity model"] = "OK"
+        self.status["meaning similarity"] = "OK"
+        self.status["NLI meaning check"] = "OK"
+        self.status["LanguageTool grammar"] = "OFF"
         return self
 
     # ------------------------------------------------------------------ HTTP

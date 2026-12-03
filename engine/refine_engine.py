@@ -188,7 +188,37 @@ def cheap_gate(orig, cand, glossary=()):
         return False, "negation changed"
     if s1 != s2:
         return False, "qualifier / quantity / modality word changed"
+    if citation_position_bad(cand) and not citation_position_bad(orig):
+        return False, "citation moved into the middle of a sentence"
+    if repeated_citation_in_sentence(cand) and not repeated_citation_in_sentence(orig):
+        return False, "same citation repeated within one sentence"
     return True, ""
+
+
+def _cit_spans(text):
+    return [(m.start(), m.end(), re.sub(r"\s+", " ", m.group(0))) for rx in (CIT_PAREN, CIT_NARR)
+            for m in rx.finditer(text)]
+
+
+def citation_position_bad(text):
+    """True if a parenthesised citation sits in the middle of a sentence (text follows it before the full stop)."""
+    for s, e, _ in _cit_spans(text):
+        if not CIT_PAREN.fullmatch(text[s:e]):
+            continue
+        rest = text[e:].lstrip()
+        if rest and rest[0] not in ".!?”\"')]":
+            return True
+    return False
+
+
+def repeated_citation_in_sentence(text):
+    for s0, e0 in split_sentences(text):
+        seen = set()
+        for s, e, c in _cit_spans(text[s0:e0]):
+            if c in seen:
+                return True
+            seen.add(c)
+    return False
 
 
 # ----------------------------------------------------------------------------------------------
@@ -756,6 +786,92 @@ def parse_text_citations(text):
 
 
 # ----------------------------------------------------------------------------------------------
+# Citation correction (deterministic; the reference list decides co-authorship)
+# ----------------------------------------------------------------------------------------------
+_CAUTH = r"[A-Z][\w'’\-]+"
+_CYEAR = r"(?:19|20)\d{2}[a-z]?"
+# "(Thakran (2026) et al., 2026)" -> "(Thakran et al., 2026)"; only when the two years are equal
+MAL_NESTED_ETAL = re.compile(r"\(\s*(%s)\s*\(\s*(%s)\s*\)\s*et\s+al\.?\s*,?\s*(%s)\s*\)" % (_CAUTH, _CYEAR, _CYEAR))
+# "(Polekar (2024) and Lodha, 2024)" -> "(Polekar and Lodha, 2024)" only if a reference shows both as authors
+MAL_NESTED_PAIR = re.compile(r"\(\s*(%s)\s*\(\s*(%s)\s*\)\s*(and|&)\s*(%s)\s*,?\s*(%s)\s*\)"
+                             % (_CAUTH, _CYEAR, _CAUTH, _CYEAR))
+# "(Thakran, 2026, 2026)" -> "(Thakran, 2026)"
+MAL_DUP_YEAR = re.compile(r"\(([^()]*?),\s*(%s)\s*,\s*\2\s*\)" % _CYEAR)
+
+
+def detect_citation_style(texts):
+    """'APA 7th' if parenthetical citations use '&' between authors more often than 'and'; else 'Harvard'."""
+    apa = harv = 0
+    for t in texts:
+        for m in re.finditer(r"\([^()]*\)", t):
+            c = m.group(0)
+            if not re.search(r"(?:19|20)\d{2}", c):
+                continue
+            apa += bool(re.search(r"[A-Z][\w'’\-]+ & [A-Z]", c))
+            harv += bool(re.search(r"[A-Z][\w'’\-]+ and [A-Z]", c))
+    return "APA 7th" if apa > harv else "Harvard"
+
+
+def _ref_confirms_authors(names, year, ref_texts):
+    """Return the reference entry in which all `names` are authors and `year` is the publication year, else None."""
+    for t in ref_texts:
+        ym = re.search(r"\((%s)\)" % _CYEAR, t)
+        if not ym or ym.group(1) != year:
+            continue
+        lead = t[:ym.start()]
+        if all(re.search(r"\b%s\b" % re.escape(n), lead) for n in names):
+            return t
+    return None
+
+
+def correct_citations(text, ref_texts=(), style="Harvard"):
+    """Repair malformed author-year parentheticals. Returns (new_text, changes, unresolved).
+    Only the parenthetical forms matched above are rewritten; all other text is returned unchanged."""
+    joiner = " & " if style.startswith("APA") else " and "
+    changes, unresolved = [], []
+
+    def etal(m):
+        old, name, y1, y2 = m.group(0), m.group(1), m.group(2), m.group(3)
+        if y1 != y2:
+            unresolved.append(dict(original=old, reason="nested year (%s) differs from outer year (%s); not changed" % (y1, y2)))
+            return old
+        new = "(%s et al., %s)" % (name, y2)
+        changes.append(dict(original=old, revised=new, category="Malformed citation corrected",
+                            reason="nested year removed; one author-year citation kept", reference=""))
+        return new
+
+    def pair(m):
+        old = m.group(0)
+        a, ya, conj, b, yb = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        if ya != yb:
+            unresolved.append(dict(original=old, reason="nested year (%s) differs from outer year (%s); not changed" % (ya, yb)))
+            return old
+        ref = _ref_confirms_authors([a, b], yb, ref_texts)
+        if ref:
+            new = "(%s%s%s, %s)" % (a, joiner, b, yb)
+            reason = "nested year removed; reference list shows %s and %s as co-authors of one publication" % (a, b)
+        else:
+            new = "(%s, %s; %s, %s)" % (a, ya, b, yb)
+            reason = ("nested year removed; no reference shows %s and %s as co-authors, so kept as separate sources"
+                      % (a, b))
+        changes.append(dict(original=old, revised=new, category="Malformed citation corrected", reason=reason,
+                            reference=(ref or "")[:160]))
+        return new
+
+    def dup(m):
+        old = m.group(0)
+        new = "(%s, %s)" % (m.group(1).rstrip(), m.group(2))
+        changes.append(dict(original=old, revised=new, category="Duplicate publication year corrected",
+                            reason="repeated publication year removed", reference=""))
+        return new
+
+    out = MAL_NESTED_ETAL.sub(etal, text)
+    out = MAL_NESTED_PAIR.sub(pair, out)
+    out = MAL_DUP_YEAR.sub(dup, out)
+    return out, changes, unresolved
+
+
+# ----------------------------------------------------------------------------------------------
 # Result records
 # ----------------------------------------------------------------------------------------------
 @dataclass
@@ -1002,6 +1118,25 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
         [p.text for p in doc.paras if p.kind not in ("reference", "toc", "table", "markdown")])[0]
     ctx = {"variant": variant}
 
+    # --------------------------- Phase 0: deterministic citation correction -------------------
+    # Runs before sentence jobs are built, so the corrected text is what every later stage (and
+    # the final writeback) sees. Corrections are recorded as applied edits.
+    ref_texts = [p.text for p in doc.paras if p.kind == "reference"]
+    cit_style = detect_citation_style([p.text for p in body])
+    corrected_paras = {}
+    for p in body:
+        new_txt, changes, unresolved = correct_citations(p.text, ref_texts, cit_style)
+        for u in unresolved:
+            ctx.setdefault("cit_unresolved", []).append(dict(para=p.idx, **u))
+        if new_txt != p.text:
+            corrected_paras[p.idx] = new_txt
+            for ch in changes:
+                edits.append(Edit(new_id(), p.section, p.idx, 0, "Citation correction", ch["category"],
+                                  ch["original"], ch["revised"], p.text, new_txt, reason=ch["reason"]))
+            p.text = new_txt
+    ctx["cit_style"] = cit_style
+    ctx["cit_corrected_paras"] = corrected_paras
+
     # --------------------------- Phase A: rules + grammar tool -------------------------------
     jobs = []
     for p in body:
@@ -1174,7 +1309,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     flags = build_flags(doc, jobs, cfg, backends, variant)
 
     # --------------------------- Integrity + report -------------------------------------------
-    integrity = verify_integrity(in_path, out_docx, doc, cfg, trim["removed"])
+    integrity = verify_integrity(in_path, out_docx, doc, cfg, trim["removed"], ctx.get("cit_corrected_paras"))
     ref_rows, ref_note = None, ""
     ref_paras_txt = [p.text for p in doc.paras if p.kind == "reference" and len(p.text.split()) > 4]
     if cfg.check_references and ref_paras_txt:
@@ -1288,8 +1423,9 @@ def build_flags(doc, jobs, cfg, backends, variant):
 
 
 # ----------------------------------------------------------------------------------------------
-def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None):
+def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, corrected_paras=None):
     res = []
+    corrected_paras = corrected_paras or {}
     zo, zn = zipfile.ZipFile(orig_path), zipfile.ZipFile(new_path)
     no, nn = zo.namelist(), zn.namelist()
     res.append(("Package contents identical (file list)", no == nn, "%d parts" % len(no)))
@@ -1308,6 +1444,8 @@ def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None):
     # protected content, whole document
     to = [visible_text(p) for p in ro.iter(q("p"))]
     tn = [visible_text(p) for p in rn.iter(q("p"))]
+    # the deliberate citation corrections are the baseline, so only unintended changes count
+    to = [corrected_paras.get(i, t) for i, t in enumerate(to)]
     co, cn = Counter(), Counter()
     for a, b in zip(to, tn):
         co.update(protected_items(a, cfg.glossary))

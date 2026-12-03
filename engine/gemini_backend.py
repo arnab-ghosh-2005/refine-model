@@ -125,7 +125,15 @@ class GeminiBackends:
     _RULES = (
         "Rules: keep the same meaning, facts, numbers, names, citations, quotes, and technical terms. "
         "Do not add or remove claims. Keep the same language variant (UK or US spelling). "
-        "If a sentence is already fine, return it unchanged. Do not merge, split, or drop sentences.")
+        "If a sentence is already fine, return it unchanged. Do not merge, split, or drop sentences. "
+        "Academic style: write in active voice (for example 'The study found' not 'It was found by the study'). "
+        "Do not use question words (what, why, how, when, where, which) as questions or openers; "
+        "rewrite them as statements. "
+        "Remove assumption wording (for example 'it is assumed', 'obviously', 'clearly', 'of course', "
+        "'everyone knows') and state the point directly, without adding new claims. "
+        "Never place an in-text citation in the middle of a sentence; if the sentence has one, "
+        "keep it at the end of the sentence, before the full stop. Do not repeat the same citation "
+        "within one sentence.")
 
     def _rewrite_one(self, s, instruction):
         q = ("You are editing one sentence from an academic assignment.\n"

@@ -152,3 +152,46 @@ class DocxWriteback(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThreePlusAuthorsTests(unittest.TestCase):
+    def test_parenthetical_three_authors_uses_et_al(self):
+        txt = "ROAS can mislead (Gordon, Moakler and Zettelmeyer, 2023)."
+        new, changes, _ = E.correct_citations(txt, REFS, "Harvard")
+        self.assertEqual(new, "ROAS can mislead (Gordon et al., 2023).")
+        self.assertEqual(len(changes), 1)
+
+    def test_narrative_three_authors_uses_et_al(self):
+        txt = "Gordon, Moakler and Zettelmeyer (2023) show large errors."
+        new, _, _ = E.correct_citations(txt, REFS, "Harvard")
+        self.assertEqual(new, "Gordon et al. (2023) show large errors.")
+
+    def test_apa_ampersand_three_authors(self):
+        txt = "Errors were large (Gordon, Moakler & Zettelmeyer, 2023)."
+        new, _, _ = E.correct_citations(txt, REFS, "APA 7th")
+        self.assertEqual(new, "Errors were large (Gordon et al., 2023).")
+
+    def test_two_authors_unchanged(self):
+        txt = "Shown earlier (Polekar and Lodha, 2024) and Lodha and Polekar (2024)."
+        new, changes, _ = E.correct_citations(txt, REFS, "Harvard")
+        self.assertEqual(new, txt)
+        self.assertEqual(changes, [])
+
+    def test_idempotent(self):
+        txt = "(Gordon, Moakler and Zettelmeyer, 2023)"
+        once, _, _ = E.correct_citations(txt, REFS, "Harvard")
+        twice, changes, _ = E.correct_citations(once, REFS, "Harvard")
+        self.assertEqual(twice, once)
+        self.assertEqual(changes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class DiscourseWordTests(unittest.TestCase):
+    def test_discourse_word_not_treated_as_author(self):
+        txt = "However, Sharif and Saleem (2024) argued that internal controls matter."
+        new, changes, _ = E.correct_citations(txt, REFS, "Harvard")
+        self.assertEqual(new, txt)
+        self.assertEqual(changes, [])

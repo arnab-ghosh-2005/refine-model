@@ -797,6 +797,14 @@ MAL_NESTED_PAIR = re.compile(r"\(\s*(%s)\s*\(\s*(%s)\s*\)\s*(and|&)\s*(%s)\s*,?\
                              % (_CAUTH, _CYEAR, _CAUTH, _CYEAR))
 # "(Thakran, 2026, 2026)" -> "(Thakran, 2026)"
 MAL_DUP_YEAR = re.compile(r"\(([^()]*?),\s*(%s)\s*,\s*\2\s*\)" % _CYEAR)
+# Three or more authors: "(Gordon, Moakler and Zettelmeyer, 2023)" -> "(Gordon et al., 2023)"
+# and narrative "Gordon, Moakler and Zettelmeyer (2023)" -> "Gordon et al. (2023)"
+MAL_3PLUS_PAREN = re.compile(r"\(\s*(%s)((?:\s*,\s*%s)+)\s+(?:and|&)\s+%s\s*,\s*(%s)\s*\)"
+                             % (_CAUTH, _CAUTH, _CAUTH, _CYEAR))
+# Discourse words that precede a comma ("However, Sharif and Saleem (2024)") are not author names.
+_NOT_SURNAME = r"(?!(?:However|Thus|Therefore|Moreover|Furthermore|Also|Hence|Overall|Finally|First|Second|Third|In|For|Then|Additionally|Similarly|Conversely|Indeed|Here|Next|Lastly|Consequently)\b)"
+MAL_3PLUS_NARR = re.compile(r"\b(%s%s)((?:\s*,\s*%s)+)\s+(?:and|&)\s+%s\s*\((%s)\)"
+                            % (_NOT_SURNAME, _CAUTH, _CAUTH, _CAUTH, _CYEAR))
 
 
 def detect_citation_style(texts):
@@ -865,8 +873,26 @@ def correct_citations(text, ref_texts=(), style="Harvard"):
                             reason="repeated publication year removed", reference=""))
         return new
 
+    def three_paren(m):
+        old = m.group(0)
+        new = "(%s et al., %s)" % (m.group(1), m.group(3))
+        changes.append(dict(original=old, revised=new, category="Malformed citation corrected",
+                            reason="three or more authors: Harvard/APA use 'et al.' in parenthetical citations",
+                            reference=""))
+        return new
+
+    def three_narr(m):
+        old = m.group(0)
+        new = "%s et al. (%s)" % (m.group(1), m.group(3))
+        changes.append(dict(original=old, revised=new, category="Malformed citation corrected",
+                            reason="three or more authors: Harvard/APA use 'et al.' in narrative citations",
+                            reference=""))
+        return new
+
     out = MAL_NESTED_ETAL.sub(etal, text)
     out = MAL_NESTED_PAIR.sub(pair, out)
+    out = MAL_3PLUS_PAREN.sub(three_paren, out)
+    out = MAL_3PLUS_NARR.sub(three_narr, out)
     out = MAL_DUP_YEAR.sub(dup, out)
     return out, changes, unresolved
 

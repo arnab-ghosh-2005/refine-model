@@ -195,3 +195,134 @@ class DiscourseWordTests(unittest.TestCase):
         new, changes, _ = E.correct_citations(txt, REFS, "Harvard")
         self.assertEqual(new, txt)
         self.assertEqual(changes, [])
+
+
+class SuffixDocxWriteback(unittest.TestCase):
+    def test_suffix_removed_in_body_and_reference_list_docx(self):
+        d = tempfile.mkdtemp()
+        src = os.path.join(d, "in.docx")
+        doc = Document()
+        doc.add_heading("1. Introduction", 1)
+        doc.add_paragraph("Battery employment is growing across the region (Buckley et al., 2023a) and the "
+                          "growing employment in the battery sector remains a key policy issue.")
+        doc.add_heading("References", 1)
+        doc.add_paragraph("Buckley, P. J., et al. (2023a). Battery supply chains. Journal A.")
+        doc.add_paragraph("Thakran, A. (2026). Battery workforce development. Journal X.")
+        doc.save(src)
+        out_dir = tempfile.mkdtemp()
+        cfg = E.Config(check_references=False, min_citations=0, min_verified_sources=0, use_languagetool=False)
+        r = E.refine_file(src, out_dir, cfg, StubBackend(), log=lambda *a: None)
+        joined = "\n".join(p.text for p in Document(r["docx"]).paragraphs)
+        self.assertIn("(Buckley et al., 2023)", joined)
+        self.assertNotIn("2023a", joined)
+        self.assertIn("Buckley, P. J., et al. (2023). Battery supply chains.", joined)
+        self.assertTrue(all(i["passed"] for i in r["integrity"]), r["integrity"])
+        self.assertTrue([e for e in r["edits"] if e.label == E.SUFFIX_CATEGORY])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class YearSuffixTests(unittest.TestCase):
+    """Citation Year Suffix Normalisation: deterministic plan + reference-list sync."""
+    SUFFIX_REFS = [
+        "Buckley, P. J., et al. (2023a). Battery supply chains. Journal A.",
+        "Smith, J. (2024b). Second Smith paper. Journal B.",
+        "Smith, J. (2024a). First Smith paper. Journal B.",
+        "Jones, K. (2023b). Jones paper. Journal C.",
+        "Ahmed, S., et al. (2026a). Ahmed study. Journal D.",
+        "Johnson, L. (2025c). Johnson paper. Journal E.",
+        "Vimal, R. (2026). Single Vimal paper. Journal F.",
+        "Gordon, A., Moakler, R. and Zettelmeyer, F. (2023). ROAS paper. Journal G.",
+        "Nadia, T. (2020a). Duplicate A. Journal H.",
+        "Nadia, T. (2020b). Duplicate B. Journal H.",
+    ]
+
+    def _run(self, body):
+        """Run plan + apply + sync exactly as Phase 0 does, on plain strings."""
+        ref_items = list(enumerate(self.SUFFIX_REFS))
+        plan = E.build_suffix_plan(body, ref_items)
+        out, changes, unresolved = [], [], []
+        for t in body:
+            out.append(E._apply_suffix_plan(t, plan, changes, unresolved))
+        synced = {d["ref_idx"]: E.strip_ref_year_suffix(self.SUFFIX_REFS[d["ref_idx"]], d["sfx"])
+                  for d in plan.values() if d["remove"]}
+        return out, changes, unresolved, synced
+
+    # 1-3. unnecessary suffixes a, b, c
+    def test_unnecessary_suffix_a(self):
+        out, ch, _, synced = self._run(["Growth is reported (Buckley et al., 2023a)."])
+        self.assertEqual(out, ["Growth is reported (Buckley et al., 2023)."])
+        self.assertEqual(len(ch), 1)
+        self.assertEqual(synced[0], "Buckley, P. J., et al. (2023). Battery supply chains. Journal A.")
+
+    def test_unnecessary_suffix_b_with_single_publication(self):
+        out, _, _, _ = self._run(["The lab (Vimal, 2026) and also Jones (2023b) differ."])
+        self.assertEqual(out, ["The lab (Vimal, 2026) and also Jones (2023) differ."])
+
+    def test_unnecessary_suffix_c_narrative(self):
+        out, _, _, _ = self._run(["Johnson (2025c) argues the point."])
+        self.assertEqual(out, ["Johnson (2025) argues the point."])
+
+    # 4. other alphabetical suffixes
+    def test_other_alphabetical_suffixes(self):
+        out, _, _, _ = self._run(["Reported widely (Ahmed et al., 2026a)."])
+        self.assertEqual(out, ["Reported widely (Ahmed et al., 2026)."])
+
+    # 5. multiple citations in one bracket
+    def test_multiple_citations_in_one_bracket(self):
+        out, _, _, _ = self._run(["Growth was reported (Jones, 2023b; Vimal, 2026)."])
+        self.assertEqual(out, ["Growth was reported (Jones, 2023; Vimal, 2026)."])
+
+    # 6. narrative citations
+    def test_narrative_citation_suffix(self):
+        out, _, _, _ = self._run(["Buckley et al. (2023a) show large effects."])
+        self.assertEqual(out, ["Buckley et al. (2023) show large effects."])
+
+    # 7. corporate author: no reference entry matches, so suffix is kept and reported
+    def test_corporate_author_suffix_kept(self):
+        out, _, unresolved, _ = self._run(["Figures from the agency (Eurostat, 2024a) are used."])
+        self.assertEqual(out, ["Figures from the agency (Eurostat, 2024a) are used."])
+        self.assertEqual(len(unresolved), 1)
+
+    # 9. legitimate same-author, same-year publications keep their suffixes
+    def test_same_author_same_year_kept(self):
+        out, _, unresolved, synced = self._run(["Both appear (Smith, 2024a; Smith, 2024b)."])
+        self.assertEqual(out, ["Both appear (Smith, 2024a; Smith, 2024b)."])
+        self.assertEqual(synced, {})
+        self.assertEqual(len(unresolved), 2)
+
+    # 11. ambiguous references are never merged
+    def test_ambiguous_entries_not_merged(self):
+        refs = [(0, "Nadia, T. (2020a). First. J."), (1, "Nadia, T. (2020b). Second. J.")]
+        plan = E.build_suffix_plan(["(Nadia, 2020a) and (Nadia, 2020b)"], refs)
+        self.assertTrue(all(not d["remove"] for d in plan.values()))
+
+    # 12. correct citations unchanged
+    def test_correct_citation_unchanged(self):
+        t = "This is shown elsewhere (Vimal, 2026)."
+        out, ch, _, _ = self._run([t])
+        self.assertEqual(out, [t])
+        self.assertEqual(ch, [])
+
+    # 13. technical identifiers unchanged
+    def test_identifiers_unchanged(self):
+        t = "Version 2023a of the tool, DOI 10.1000/xyz2023a and v2.0a are noted."
+        out, ch, _, _ = self._run([t])
+        self.assertEqual(out, [t])
+        self.assertEqual(ch, [])
+
+    # 8/16. sync and repeat stability
+    def test_repeated_plan_is_stable(self):
+        once, _, _, _ = self._run(["Growth (Buckley et al., 2023a) and Johnson (2025c)."])
+        twice, ch, _, _ = self._run(once)
+        self.assertEqual(twice, once)
+        self.assertEqual(ch, [])
+
+    # Three-authour / corporate forms are covered by the rules above; this checks the 10. university restriction
+    # path: a suffix is removed only when the reference entry allows it, never by guessing.
+    def test_reference_without_suffix_keeps_text_suffix(self):
+        refs = [(0, "Vimal, R. (2026). Only paper. J.")]
+        plan = E.build_suffix_plan(["(Vimal, 2026a)"], refs)
+        self.assertFalse(plan[("Vimal", "2026")]["remove"])

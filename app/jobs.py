@@ -106,6 +106,10 @@ class Worker:
         try:
             overrides = job.get("options") or {}
             cfg = Config(**overrides)
+            # Rewriting and prose humanization are intentionally disabled server-side.
+            # Client job options cannot re-enable either path.
+            cfg.use_model_rewrite = False
+            cfg.humanize_edits = False
             in_path = os.path.join(self.store.dir(jid), "input.docx")
             out_dir = os.path.join(self.store.dir(jid), "output")
             logs = []

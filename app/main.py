@@ -31,7 +31,7 @@ state = {}
 
 # Options a client may set. Model names and runtime switches stay server-side.
 ALLOWED_OPTIONS = {
-    "english", "intensity", "use_languagetool", "use_model_rewrite", "use_nli",
+    "english", "intensity", "use_languagetool", "use_nli",
     "sim_threshold_model", "sim_threshold_rule", "nli_threshold", "max_word_change_ratio",
     "max_length_change", "substantial_ratio", "min_body_words", "edit_tables", "glossary",
     "long_sentence_words", "word_limit", "word_tolerance", "trim_to_limit", "word_count_offset",
@@ -63,7 +63,8 @@ async def lifespan(app: FastAPI):
     # turn the rewrite model off on small instances (it needs ~3 GB RAM).
     cfg = Config(
         use_languagetool=_env_flag("USE_LANGUAGETOOL", True),
-        use_model_rewrite=_env_flag("USE_MODEL_REWRITE", True),
+        use_model_rewrite=False,
+        humanize_edits=False,
         use_nli=_env_flag("USE_NLI", True),
     )
     log = lambda *a: print(*a, flush=True)

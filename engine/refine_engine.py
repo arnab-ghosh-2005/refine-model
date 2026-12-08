@@ -46,8 +46,9 @@ def q(tag):
 class Config:
     english: str = "auto"              # "UK" | "US" | "auto" (follow the dominant spelling in the document)
     intensity: str = "medium"          # light = artefacts+spelling | medium = +filler+grammar+targeted model | strong = +model on all sentences
+    humanize_edits: bool = False       # disabled: no final prose-rewrite pass
     use_languagetool: bool = True
-    use_model_rewrite: bool = True
+    use_model_rewrite: bool = False    # disabled: retain deterministic checks and corrections only
     use_nli: bool = True
     rewrite_model: str = "grammarly/coedit-large"
     sim_model: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -74,6 +75,7 @@ class Config:
     max_ref_age_years: int = 10
     check_references: bool = True       # look every reference up on Crossref (needs internet)
     crossref_email: str = ""            # optional, makes Crossref treat you as a polite user
+    citation_policy: str = "AUTO"       # AUTO | STANDARD | NO_SUFFIX (see CITATION_POLICIES)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -174,14 +176,28 @@ def meaning_signature(text):
     return neg, words
 
 
+# A sentence boundary inside a single sentence candidate: ". " or "? " or "! " followed by a capital.
+_INNER_BOUNDARY = re.compile(r"[.!?]\s+(?=[A-Z])")
+
+
+def _numbers(text):
+    return set(re.findall(r"\d+(?:[.,]\d+)?", text))
+
+
 def cheap_gate(orig, cand, glossary=()):
     """Deterministic guards that need no model.  Returns (ok, reason)."""
     if not cand.strip():
         return False, "empty result"
+    if len(_INNER_BOUNDARY.findall(cand.strip())) > len(_INNER_BOUNDARY.findall(orig.strip())):
+        return False, "sentence split or merged by rewrite"
+    if looks_like_heading(cand.strip(), "") and not looks_like_heading(orig.strip(), ""):
+        return False, "rewrite became heading-like text"
     if protected_items(orig, glossary) != protected_items(cand, glossary):
         return False, "protected item (citation/number/term) changed"
     if mid_sentence_caps(orig) != mid_sentence_caps(cand):
         return False, "proper noun / capitalised term changed"
+    if _numbers(orig) - _numbers(cand):
+        return False, "number or quantity removed"
     n1, s1 = meaning_signature(orig)
     n2, s2 = meaning_signature(cand)
     if n1 != n2:
@@ -412,6 +428,8 @@ HEAD_RX = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s+\S")
 CAPTION_RX = re.compile(r"^\s*(Table|Figure|Fig\.|Chart|Source|Sources|Note|Notes)\b", re.I)
 META_RX = re.compile(r"^\s*(Date|Word Count|Student|Name|ID|Course|Unit|Module|Lecturer|Tutor)\s*:", re.I)
 REF_HEAD_RX = re.compile(r"^\s*(?:\d+\.?\s*)?(references?|reference list|bibliography|works cited)\s*$", re.I)
+# A bibliography entry: "Surname, A. B. (2024a)." Inside the reference list this is an entry, never a heading.
+REF_ENTRY_RX = re.compile(r"^\s*[A-Z][\w'’\-]+(?:\s+[A-Z][\w'’\-]+)*,\s+[A-Z]\.[^()]{0,80}\((?:19|20)\d{2}[a-z]?\)")
 TOC_HEAD_RX = re.compile(r"^\s*(table of contents|contents)\s*$", re.I)
 APPX_RX = re.compile(r"^\s*appendi(x|ces)\b", re.I)
 
@@ -506,7 +524,7 @@ class Docx:
                 para.kind, para.skip_reason = "table", "inside table / text box (locked)"
             elif re.search(r"\t\s*\d+\s*$", text) or re.search(r"\.{4,}\s*\d+\s*$", text):
                 para.kind, para.skip_reason = "toc", "table-of-contents line (locked)"
-            elif looks_like_heading(text, style):
+            elif looks_like_heading(text, style) and not (in_refs and REF_ENTRY_RX.match(t)):
                 para.kind, para.skip_reason = "heading", "heading (locked)"
                 if REF_HEAD_RX.match(t):
                     in_refs, in_toc = True, False
@@ -805,6 +823,173 @@ MAL_3PLUS_PAREN = re.compile(r"\(\s*(%s)((?:\s*,\s*%s)+)\s+(?:and|&)\s+%s\s*,\s*
 _NOT_SURNAME = r"(?!(?:However|Thus|Therefore|Moreover|Furthermore|Also|Hence|Overall|Finally|First|Second|Third|In|For|Then|Additionally|Similarly|Conversely|Indeed|Here|Next|Lastly|Consequently)\b)"
 MAL_3PLUS_NARR = re.compile(r"\b(%s%s)((?:\s*,\s*%s)+)\s+(?:and|&)\s+%s\s*\((%s)\)"
                             % (_NOT_SURNAME, _CAUTH, _CAUTH, _CAUTH, _CYEAR))
+
+
+# Year suffixes ("2023a", "2024b", any lowercase letter) on author-year citations, parenthetical or narrative.
+# Group 'auth' is the author phrase, 'sep' the separator before the year, 'sfx' the optional letter.
+_CITE_YEAR = re.compile(r"\b(?P<auth>[A-Z][\w'’\-]+(?:\s+et\s+al\.?|(?:\s*,\s*[A-Z][\w'’\-]+)*\s+(?:and|&)\s+[A-Z][\w'’\-]+)?)"
+                        r"(?P<sep>\s*,\s*|\s*\(\s*)(?P<year>(?:19|20)\d{2})(?P<sfx>[a-z]?)\b")
+_REF_HEAD = re.compile(r"\s*([A-Z][\w'’\-]+)")
+_REF_YEAR = re.compile(r"\(((?:19|20)\d{2})([a-z]?)\)")
+SUFFIX_CATEGORY = "Citation Year Suffix Normalisation"
+
+
+CITATION_POLICIES = ("AUTO", "STANDARD", "NO_SUFFIX")
+CLS_REMOVED = "Removed — unnecessary"
+CLS_DISAMB = "Preserved — legitimate disambiguation"
+CLS_CONFLICT = "Preserved — university policy conflict"
+CLS_UNRESOLVED = "Unresolved — reference identity uncertain"
+
+
+def _cite_surname(auth):
+    return re.match(r"[A-Z][\w'’\-]+", auth).group(0)
+
+
+def _ref_stem(ref_text):
+    """Reference text with its year suffix dropped, used to compare publications."""
+    return re.sub(r"\s+", " ", re.sub(r"\(((?:19|20)\d{2})[a-z]?\)", r"(\1)", ref_text)).strip().lower()
+
+
+_NAME_RX = re.compile(r"[A-Z][\w'’\-]+")
+_REF_AUTHOR_RX = re.compile(r"([A-Z][\w'’\-]+),\s+[A-Z]\.")
+
+
+def _body_label(auth):
+    """In-text author label as APA renders it: 'Smith', 'Smith & Jones', or 'Smith et al.' (3+ authors)."""
+    if "et al" in auth:
+        return "%s et al." % _NAME_RX.match(auth).group(0)
+    names = _NAME_RX.findall(auth)
+    if len(names) >= 3:
+        return "%s et al." % names[0]
+    if len(names) == 2:
+        return "%s & %s" % (names[0], names[1])
+    return names[0]
+
+
+def _ref_label(ref_text, year_match):
+    """Complete author group of a reference entry, and the in-text label it renders to. Returns (label, names)."""
+    lead = ref_text[:year_match.start()]
+    names = _REF_AUTHOR_RX.findall(lead)
+    if not names:
+        m = _NAME_RX.match(lead.strip())
+        if not m:
+            return None, []
+        names = [m.group(0)]
+    if "et al" in lead or len(names) >= 3:
+        return "%s et al." % names[0], names
+    if len(names) == 2:
+        return "%s & %s" % (names[0], names[1]), names
+    return names[0], names
+
+
+_PROHIBIT = re.compile(
+    r"(?i)((cite|citing|citation|reference|use)s?\s+(without|with no)\s+((a|b|c|any|year|letter)\s+)*suffix(es)?|"
+    r"no (year )?suffix(es)? (in|for|on) (in-text )?(citation|reference)s?|"
+    r"(do not|don'?t|must not|never) use (year )?(suffix(es)?|a,? b,? (and )?c|letters? after (the )?year)|"
+    r"(a|b|c)\s*,\s*(b|c)\s*(,|and)\s*(c|etc)[^.\n]{0,40}(not|prohibit|forbid|avoid)|"
+    r"year[- ]suffix(es)? (are|is) (not )?(permitted|allowed|prohibited|forbidden))")
+
+
+def resolve_citation_policy(requested, texts):
+    """Returns (effective_policy, reason). Explicit STANDARD/NO_SUFFIX is honoured. AUTO activates NO_SUFFIX
+    when the supplied document states the restriction; otherwise it uses STANDARD. Nothing is guessed."""
+    if requested in ("STANDARD", "NO_SUFFIX"):
+        return requested, "set explicitly in the job options"
+    for t in texts:
+        m = _PROHIBIT.search(t)
+        if m:
+            return "NO_SUFFIX", "AUTO: the document states a suffix restriction (\"%s\")" % m.group(0)[:120]
+    return "STANDARD", "AUTO: no suffix restriction found in the supplied document; standard policy applied"
+
+
+def build_suffix_plan(body_texts, ref_items, policy="AUTO"):
+    """Decide which year suffixes are unnecessary. Keyed by (in-text author label, year), where the label is
+    built from the complete author group (single, two-author, or et al.), so distinct author groups are not merged.
+    ref_items: [(para_idx, text)] for reference-list entries. A suffix is removed only when exactly one
+    reference entry has that author and year, carries that suffix, and the body uses no other suffix for it.
+    Every other case is kept and tagged with a 'kind': missing, duplicate, disambiguation, unmatched, mismatch.
+    Returns {key: dict(remove, kind, sfx, ref_idx, ref_text, reason, policy)} for each suffixed key."""
+    usage = defaultdict(set)
+    for t in body_texts:
+        for m in _CITE_YEAR.finditer(t):
+            usage[(_body_label(m.group("auth")), m.group("year"))].add(m.group("sfx"))
+    refs = defaultdict(list)
+    for idx, t in ref_items:
+        y = _REF_YEAR.search(t)
+        if not y:
+            continue
+        label, _names = _ref_label(t, y)
+        if label:
+            refs[(label, y.group(1))].append((idx, y.group(2), t))
+    plan = {}
+    for key, used in usage.items():
+        sfxs = used - {""}
+        rs = refs.get(key, [])
+        # A reference suffix is unnecessary when the only publication with this author group and year is cited
+        # without suffix in the text; the reference entry is then synchronised.
+        if not sfxs and not (len(rs) == 1 and rs[0][1]):
+            continue
+        if not rs:
+            d = dict(remove=False, kind="missing", reason="no reference entry found for this author and year; suffix kept")
+        elif len(rs) > 1:
+            if len({_ref_stem(r[2]) for r in rs}) == 1:
+                d = dict(remove=False, kind="duplicate", ref_text=" | ".join(r[2] for r in rs)[:300],
+                         reason="%d identical reference entries; suffix kept until the duplicates are consolidated" % len(rs))
+            else:
+                d = dict(remove=False, kind="disambiguation", ref_text=" | ".join(r[2] for r in rs)[:300],
+                         reason="%d distinct publications share this author and year; suffix kept" % len(rs))
+        elif not sfxs:
+            d = dict(remove=True, kind="unique", sfx=rs[0][1], ref_idx=rs[0][0], ref_text=rs[0][2],
+                     reason="only one publication with this author group and year; cited without suffix, so the reference suffix is unnecessary")
+        elif not rs[0][1]:
+            d = dict(remove=False, kind="unmatched", ref_text=rs[0][2],
+                     reason="reference entry has no year suffix but the text uses one; kept for review")
+        elif sfxs != {rs[0][1]}:
+            d = dict(remove=False, kind="mismatch", ref_text=rs[0][2],
+                     reason="text uses suffixes %s but the reference entry has '%s'; kept for review"
+                     % (sorted(sfxs), rs[0][1]))
+        else:
+            d = dict(remove=True, kind="unique", sfx=rs[0][1], ref_idx=rs[0][0], ref_text=rs[0][2],
+                     reason="only one publication by this author in this year; suffix unnecessary")
+        d["policy"] = policy
+        plan[key] = d
+    return plan
+
+
+def classify_suffix(kind, policy):
+    if kind == "unique":
+        return CLS_REMOVED
+    if kind == "disambiguation":
+        return CLS_CONFLICT if policy == "NO_SUFFIX" else CLS_DISAMB
+    return CLS_UNRESOLVED
+
+
+def _audit_row(original, final, cls, ref, style, policy, reason, section, para):
+    return dict(classification=cls, original=original, final=final, matched_reference=ref or "",
+                detected_style=style, applied_policy=policy, reason=reason,
+                location="%s, paragraph %s" % (section or "", "" if para is None else para), verification="")
+
+
+def strip_ref_year_suffix(ref_text, sfx):
+    """'Buckley, P. J., et al. (2023a).' -> 'Buckley, P. J., et al. (2023).' for the given suffix only."""
+    return re.sub(r"\(((?:19|20)\d{2})%s\)" % sfx, r"(\1)", ref_text, count=1)
+
+
+def _apply_suffix_plan(text, plan, changes, unresolved):
+    def rep(m):
+        old, sfx = m.group(0), m.group("sfx")
+        d = plan.get((_body_label(m.group("auth")), m.group("year")))
+        if not sfx or d is None:
+            return old
+        if d["remove"] and sfx == d["sfx"]:
+            new = m.group("auth") + m.group("sep") + m.group("year")
+            changes.append(dict(original=old, revised=new, category=SUFFIX_CATEGORY, reason=d["reason"],
+                                reference=d["ref_text"][:160]))
+            return new
+        unresolved.append(dict(original=old, reason=d["reason"], kind=d["kind"],
+                               reference=(d.get("ref_text") or "")[:160]))
+        return old
+    return _CITE_YEAR.sub(rep, text)
 
 
 def detect_citation_style(texts):
@@ -1127,6 +1312,8 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note):
 
 def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     cfg = cfg or Config()
+    if cfg.citation_policy not in CITATION_POLICIES:
+        raise ValueError("citation_policy must be one of %s" % (CITATION_POLICIES,))
     os.makedirs(out_dir, exist_ok=True)
     backends = backends or Backends(cfg, log)
     gl = cfg.glossary
@@ -1150,17 +1337,72 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     ref_texts = [p.text for p in doc.paras if p.kind == "reference"]
     cit_style = detect_citation_style([p.text for p in body])
     corrected_paras = {}
+    orig_body = {p.idx: p.text for p in body}
+    # 0a. structural repairs (nested years, duplicate years, 3+ authors)
     for p in body:
         new_txt, changes, unresolved = correct_citations(p.text, ref_texts, cit_style)
         for u in unresolved:
             ctx.setdefault("cit_unresolved", []).append(dict(para=p.idx, **u))
         if new_txt != p.text:
-            corrected_paras[p.idx] = new_txt
             for ch in changes:
                 edits.append(Edit(new_id(), p.section, p.idx, 0, "Citation correction", ch["category"],
                                   ch["original"], ch["revised"], p.text, new_txt, reason=ch["reason"]))
             p.text = new_txt
+    # 0b. year-suffix normalisation, planned over the whole document so every use of an author-year is seen
+    ref_items = [(p.idx, p.text) for p in doc.paras if p.kind == "reference"]
+    # Planned over every in-text paragraph (short ones included) so no suffix escapes the audit; only
+    # editable body paragraphs are rewritten, short paragraphs are reported.
+    scan_paras = [p for p in doc.paras if p.kind in ("body", "short", "caption") and not p.in_table]
+    requested_policy = cfg.citation_policy
+    effective_policy, policy_reason = resolve_citation_policy(
+        requested_policy, [p.text for p in doc.paras if p.kind not in ("reference",)])
+    cfg.citation_policy = effective_policy
+    ctx["policy_reason"] = policy_reason
+    ctx["requested_policy"] = requested_policy
+    suffix_plan = build_suffix_plan([p.text for p in scan_paras], ref_items, cfg.citation_policy)
+    suffix_audit = []
+    for p in scan_paras:
+        if p.kind != "body":
+            un_list = []
+            _apply_suffix_plan(p.text, suffix_plan, [], un_list)
+            for u in un_list:
+                ctx.setdefault("cit_unresolved", []).append(dict(para=p.idx, section=p.section, **u))
+    for p in body:
+        ch_list, un_list = [], []
+        new_txt = _apply_suffix_plan(p.text, suffix_plan, ch_list, un_list)
+        for u in un_list:
+            ctx.setdefault("cit_unresolved", []).append(dict(para=p.idx, section=p.section, **u))
+        if new_txt != p.text:
+            for ch in ch_list:
+                edits.append(Edit(new_id(), p.section, p.idx, 0, "Citation correction", SUFFIX_CATEGORY,
+                                  ch["original"], ch["revised"], p.text, new_txt, reason=ch["reason"]))
+                suffix_audit.append(_audit_row(ch["original"], ch["revised"], CLS_REMOVED, ch["reference"],
+                                               cit_style, cfg.citation_policy, ch["reason"], p.section, p.idx))
+            p.text = new_txt
+    # 0c. reference-list synchronisation: only the entry matched to a removed suffix changes
+    synced_refs = set()
+    for key, d in suffix_plan.items():
+        if d["remove"]:
+            synced_refs.add(d["ref_idx"])
+    for p in doc.paras:
+        if p.kind != "reference" or p.idx not in synced_refs:
+            continue
+        d = next(v for v in suffix_plan.values() if v.get("remove") and v["ref_idx"] == p.idx)
+        new_ref = strip_ref_year_suffix(p.text, d["sfx"])
+        if new_ref != p.text:
+            edits.append(Edit(new_id(), p.section, p.idx, 0, "Citation correction", SUFFIX_CATEGORY, p.text, new_ref,
+                              p.text, new_ref, reason="reference entry year suffix synchronised with in-text citation"))
+            write_paragraph_text(p.el, new_ref)
+            p.text = new_ref
+            ctx.setdefault("cit_ref_synced", []).append(p.idx)
+    for p in body:
+        if p.text != orig_body[p.idx]:
+            corrected_paras[p.idx] = p.text
+    for p in doc.paras:
+        if p.kind == "reference" and p.idx in ctx.get("cit_ref_synced", []):
+            corrected_paras[p.idx] = p.text
     ctx["cit_style"] = cit_style
+    ctx["cit_corrected_paras"] = corrected_paras
     ctx["cit_corrected_paras"] = corrected_paras
 
     # --------------------------- Phase A: rules + grammar tool -------------------------------
@@ -1227,7 +1469,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
                 job.edits.append(ed)
 
     # --------------------------- Phase B: model rewrite (targeted) -----------------------------
-    if backends.rw is not None and cfg.intensity != "light":
+    if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
         def wants(j):
             if getattr(backends, "rewrite_all", False):   # Gemini mode: Gemini checks every sentence
                 return len(j.cur.split()) >= 3
@@ -1314,6 +1556,73 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     # --------------------------- Word-limit trimming -----------------------------------------
     trim = plan_trim(doc, jobs, cfg, edits, new_id)
 
+    # --------------------------- Natural-prose pass -------------------------------------------
+    # Run once after editing and trimming, so the remaining text is polished as natural academic
+    # prose. Candidates still pass the same protected-content, meaning, length and word-change gates.
+    if cfg.use_model_rewrite and cfg.humanize_edits and backends.rw is not None:
+        humanize_jobs = [j for j in jobs if not j.deleted and len(j.final.split()) >= 6]
+        humanize_out = backends.rewrite(
+            [j.final for j in humanize_jobs],
+            "Make this sentence read as natural, clear academic prose while preserving its exact meaning: ",
+            sections=[para_by_idx[j.pi].section for j in humanize_jobs],
+        )
+        accepted_humanization = []
+        pending_humanization = []
+        for j, cand in zip(humanize_jobs, humanize_out):
+            if not cand or not cand.strip() or cand.strip() == j.final.strip():
+                continue
+            sec = para_by_idx[j.pi].section
+            ed = Edit(new_id(), sec, j.pi, j.si, "Humanization",
+                      "Natural academic prose", j.final, cand.strip(), j.orig)
+            ok, why = cheap_gate(j.final, cand.strip(), gl)
+            length_ratio = len(cand.split()) / max(1, len(j.final.split()))
+            changed_ratio = word_change_ratio(j.final, cand.strip())
+            if not ok:
+                ed.status, ed.reason = "Rolled back", why
+            elif abs(length_ratio - 1) > cfg.max_length_change:
+                ed.status, ed.reason = "Rolled back", "length changed too much"
+            elif changed_ratio > cfg.max_word_change_ratio:
+                ed.status, ed.reason = "Rolled back", "too many words changed"
+            j.edits.append(ed)
+            if ed.status == "Applied":
+                pending_humanization.append((j, cand.strip(), ed))
+        if pending_humanization:
+            sims = backends.similarity(
+                [j.final for j, _, _ in pending_humanization],
+                [cand for _, cand, _ in pending_humanization],
+            )
+            ents = backends.entailment(
+                [j.final for j, _, _ in pending_humanization],
+                [cand for _, cand, _ in pending_humanization],
+            )
+            for (j, cand, ed), sv, ev in zip(pending_humanization, sims, ents):
+                ed.sim = round(sv, 3)
+                ed.nli = None if ev is None else round(ev, 3)
+                if sv < cfg.sim_threshold_model:
+                    ed.status, ed.reason = "Rolled back", "meaning similarity %.2f below %.2f" % (
+                        sv, cfg.sim_threshold_model)
+                elif ev is not None and ev < cfg.nli_threshold:
+                    ed.status, ed.reason = "Rolled back", "entailment %.2f below %.2f" % (
+                        ev, cfg.nli_threshold)
+                else:
+                    orig_sim = backends.similarity([j.orig], [cand])[0]
+                    if orig_sim < cfg.sim_threshold_model:
+                        ed.status, ed.reason = "Rolled back", "combined humanization drifted (similarity %.2f)" % orig_sim
+                    else:
+                        j.cur = cand
+                        j.final = cand
+                        ed.sentence_after = cand
+                        ed.review = "Yes" if word_change_ratio(ed.sentence_before, cand) > cfg.substantial_ratio else "No"
+                        accepted_humanization.append(ed)
+        edits.extend(ed for j in humanize_jobs for ed in j.edits if ed.kind == "Humanization")
+        if accepted_humanization:
+            log("  humanization applied to %d sentence(s)" % len(accepted_humanization))
+            for j in humanize_jobs:
+                if j.final != j.orig:
+                    for ed in j.edits:
+                        if ed.status == "Applied":
+                            ed.sentence_after = j.final
+
     # --------------------------- Write back --------------------------------------------------
     by_par = defaultdict(list)
     for j in jobs:
@@ -1321,7 +1630,19 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     changed_paras = 0
     for pi, js in by_par.items():
         p = para_by_idx[pi]
-        if write_paragraph_text(p.el, assemble_paragraph(p.text, js)):
+        assembled = assemble_paragraph(p.text, js)
+        # Final citation pass after all AI rewriting: a suffix that a rewrite restored is removed again
+        # when the Phase 0 plan decided it is unnecessary.
+        ch_final = []
+        final_txt = _apply_suffix_plan(assembled, suffix_plan, ch_final, [])
+        for ch in ch_final:
+            edits.append(Edit(new_id(), p.section, pi, 0, "Citation correction", SUFFIX_CATEGORY,
+                              ch["original"], ch["revised"], assembled, final_txt,
+                              reason="final pass after rewriting: " + ch["reason"]))
+            suffix_audit.append(_audit_row(ch["original"], ch["revised"], CLS_REMOVED, ch["reference"], cit_style,
+                                           cfg.citation_policy, "restored by rewriting, removed in final pass",
+                                           p.section, pi))
+        if write_paragraph_text(p.el, final_txt):
             changed_paras += 1
 
     out_docx = os.path.join(out_dir, base + "_refined.docx")
@@ -1330,6 +1651,44 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
         for zi in doc.zin.infolist():
             data = new_xml if zi.filename == "word/document.xml" else doc.zin.read(zi.filename)
             zout.writestr(zi, data)
+
+    # --------------------------- Citation suffix verification (reopens the saved DOCX) ----------
+    saved_paras = Docx(out_docx).paras
+    saved_text = "\n".join(p.text for p in saved_paras)
+    # In-text citations only: reference-list entries also look like "Author, 2024a" and must not be counted here
+    intext_text = "\n".join(p.text for p in saved_paras if p.kind not in ("reference", "heading", "toc"))
+    suffix_rows = list(suffix_audit)
+    for u in ctx.get("cit_unresolved", []):
+        cls = classify_suffix(u["kind"], cfg.citation_policy) if u.get("kind") else CLS_UNRESOLVED
+        suffix_rows.append(_audit_row(u.get("original", ""), u.get("original", ""), cls, u.get("reference", ""),
+                                      cit_style, cfg.citation_policy, u.get("reason", ""), u.get("section", ""),
+                                      u.get("para")))
+    for r in suffix_rows:
+        if r["classification"] == CLS_REMOVED:
+            ok = r["original"] not in saved_text and r["final"] in saved_text
+        elif r["classification"].startswith("Preserved"):
+            ok = r["original"] in saved_text
+        else:
+            ok = None
+        r["verification"] = ("Needs review" if ok is None else
+                             "Verified in saved DOCX" if ok else "FAILED: not as expected in saved DOCX")
+    # Mandatory scan of the saved DOCX under NO_SUFFIX: any remaining suffixed in-text citation is a violation.
+    remaining = sorted(set(m.group(0) for m in _CITE_YEAR.finditer(intext_text) if m.group("sfx")))
+    conflicts = sum(1 for r in suffix_rows if r["classification"] in (CLS_CONFLICT, CLS_UNRESOLVED))
+    if cfg.citation_policy == "NO_SUFFIX":
+        status = "FULLY COMPLIANT" if not remaining and conflicts == 0 else "NOT FULLY COMPLIANT"
+    else:
+        status = "NOT APPLICABLE (suffixes permitted under %s policy)" % cfg.citation_policy
+    intext_in = "\n".join(p.text for p in doc.paras if p.kind not in ("reference", "heading", "toc"))
+    compliance_status = dict(policy=cfg.citation_policy, requested=ctx.get("requested_policy"),
+                             reason=ctx.get("policy_reason", ""), status=status,
+                             suffixes_detected=sum(1 for m in _CITE_YEAR.finditer(intext_in) if m.group("sfx")),
+                             removed=sum(1 for r in suffix_rows if r["classification"] == CLS_REMOVED),
+                             preserved_legitimate=sum(1 for r in suffix_rows if r["classification"] == CLS_DISAMB),
+                             prohibited_remaining=len(remaining), prohibited_remaining_examples=remaining[:20],
+                             unresolved_conflicts=conflicts)
+    suffix_counts = {k: sum(1 for r in suffix_rows if r["classification"] == k)
+                     for k in (CLS_REMOVED, CLS_DISAMB, CLS_CONFLICT, CLS_UNRESOLVED)}
 
     # --------------------------- Flags --------------------------------------------------------
     flags = build_flags(doc, jobs, cfg, backends, variant)
@@ -1350,14 +1709,20 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
             ref_note = "Reference check could not run: %s" % str(e)[:100]
     compliance = compute_compliance(doc, cfg, trim, ref_rows, ref_note)
     meta = dict(base=base, variant=variant, changed_paras=changed_paras, body_paras=len(body),
-                backends=dict(backends.status), compliance=compliance, trim=trim)
+                backends=dict(backends.status), compliance=compliance, trim=trim,
+                suffix_audit=suffix_rows, compliance_status=compliance_status)
     xlsx = os.path.join(out_dir, base + "_refinement_report.xlsx")
     stats = write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta)
     audit = os.path.join(out_dir, base + "_audit_log.json")
     with open(audit, "w", encoding="utf-8") as f:
         json.dump(dict(stats=stats, config=asdict(cfg), backends=backends.status, integrity=integrity,
+                       citation_policy=cfg.citation_policy, citation_suffix_counts=suffix_counts,
+                       citation_compliance=compliance_status,
+                       citation_suffix_audit=suffix_rows, cit_unresolved=ctx.get("cit_unresolved", []),
                        edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags]), f, indent=1, default=str)
-    return dict(docx=out_docx, report=xlsx, audit=audit, stats=stats, integrity=integrity, edits=edits, flags=flags)
+    return dict(docx=out_docx, report=xlsx, audit=audit, stats=stats, integrity=integrity, edits=edits,
+                flags=flags, suffix_audit=suffix_rows, suffix_counts=suffix_counts,
+                compliance_status=compliance_status)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1484,6 +1849,8 @@ def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, correcte
     locked_ok = True
     kinds = {p.idx: p.kind for p in doc.paras}
     for i, (a, b) in enumerate(zip(to, tn)):
+        if kinds.get(i) == "reference" and a != b and i in corrected_paras:
+            continue  # reference entry synchronised with a deliberate suffix correction
         if kinds.get(i) != "body" and a != b and not (cfg.edit_tables and kinds.get(i) == "table"):
             locked_ok = False
     res.append(("Headings, TOC, tables, captions, references untouched", locked_ok, "locked paragraphs compared"))
@@ -1578,7 +1945,7 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         ("By Section sheet", "Which section was improved and in what way."),
         ("Flags sheet", "Problems the tool deliberately did NOT rewrite (needs author input / evidence)."),
         ("Integrity sheet", "Proof the document structure and formatting did not change."),
-        ("Note", "This is an academic writing editor. It makes no promise about any AI-detection score."),
+        ("Note", "This is an academic writing editor. The natural-prose pass improves clarity and style; it makes no promise about any AI-detection score."),
     ]
     for r in rows:
         ws.append(list(r))
@@ -1681,6 +2048,12 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
                 value="Suggestions only: add a citation only if the source truly supports that sentence.")
 
     # Integrity --------------------------------------------------------------------------------
+    sheet(wb.create_sheet("Citation Suffix Audit"),
+          ["Classification", "Original", "Final", "Matched reference", "Detected style", "Applied policy",
+           "Reason", "Location", "Verification"],
+          [[r["classification"], r["original"], r["final"], r["matched_reference"], r["detected_style"],
+            r["applied_policy"], r["reason"], r["location"], r["verification"]] for r in meta.get("suffix_audit", [])],
+          [30, 30, 30, 50, 14, 14, 50, 26, 24])
     ws = wb.create_sheet("Integrity")
     sheet(ws, ["Check", "Result", "Detail"], [[i["check"], "PASS" if i["passed"] else "FAIL", i["detail"]] for i in integrity],
           [70, 10, 60])

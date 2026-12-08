@@ -126,6 +126,8 @@ class GeminiBackends:
         "Rules: keep the same meaning, facts, numbers, names, citations, quotes, and technical terms. "
         "Do not add or remove claims. Keep the same language variant (UK or US spelling). "
         "If a sentence is already fine, return it unchanged. Do not merge, split, or drop sentences. "
+        "Write clear, natural academic prose with varied but not artificial sentence rhythm. "
+        "Avoid generic AI-writing formulas, repeated stock phrases and overly symmetrical constructions. "
         "Academic style: write in active voice (for example 'The study found' not 'It was found by the study'). "
         "Do not use question words (what, why, how, when, where, which) as questions or openers; "
         "rewrite them as statements. "

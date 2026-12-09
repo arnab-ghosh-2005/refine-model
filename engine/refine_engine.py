@@ -48,9 +48,10 @@ class Config:
     intensity: str = "medium"          # light = artefacts+spelling | medium = +filler+grammar+targeted model | strong = +model on all sentences
     humanize_edits: bool = False       # disabled: no final prose-rewrite pass
     use_languagetool: bool = True
-    use_model_rewrite: bool = False    # disabled: retain deterministic checks and corrections only
+    use_model_rewrite: bool = True     # local Hugging Face rewrite model enabled by default
     use_nli: bool = True
-    rewrite_model: str = "grammarly/coedit-large"
+    rewrite_model: str = "google/flan-t5-base"
+    rewrite_tone: str = "academic"    # the generated DOCX is always refined in this tone
     sim_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     nli_model: str = "cross-encoder/nli-deberta-v3-small"
     sim_threshold_model: float = 0.92   # meaning similarity needed for model rewrites
@@ -794,13 +795,76 @@ def parse_text_citations(text):
         for part in re.split(r";", inner):
             mm = re.search(r"([A-Z][\w'’\-]+)(?:\s+(?:and|&)\s+[A-Z][\w'’\-]+|\s+et al\.?)?,?\s*((?:19|20)\d{2})", part)
             if mm:
-                out.append((mm.group(1).lower(), mm.group(2), mm.group(0)))
+                out.append((mm.group(1).lower(), mm.group(2), m.group(0)))
     for m in CIT_NARR.finditer(text):
         mm = re.match(r"([A-Z][\w'’\-]+)", m.group(0))
         yy = re.search(r"((?:19|20)\d{2})", m.group(0))
         if mm and yy:
             out.append((mm.group(1).lower(), yy.group(1), m.group(0)))
     return out
+
+
+def citation_inventory(text):
+    """Citation identities and source forms, keyed by author + base year.
+
+    Year suffixes are deliberately ignored: ``2023a`` and ``2023`` identify the same
+    work for loss detection because suffix normalisation may legitimately change them.
+    """
+    found = parse_text_citations(text)
+    return Counter((author, year) for author, year, _ in found), {
+        (author, year): raw for author, year, raw in found
+    }
+
+
+def citation_restore_text(raw, author, year):
+    """Return a safe parenthetical form for restoring a lost citation at paragraph end."""
+    if raw.startswith("("):
+        for part in raw[1:-1].split(";"):
+            if re.search(r"\b%s\b" % re.escape(author), part, re.I) and re.search(r"\b%s" % year, part):
+                return "(" + part.strip() + ")"
+    name = re.match(r"\s*([A-Z][\w'’\-]*(?:\s+et al\.?)?)", raw)
+    return "(%s, %s)" % (name.group(1) if name else author.title(), year)
+
+
+def restore_missing_intext_citations(doc, expected, source_meta, cfg, edits, new_id, suffix_plan=None, log=print):
+    """Restore author-year citations absent from the saved DOCX.
+
+    ``expected`` is captured from the uploaded document after deterministic citation
+    corrections.  Matching is paragraph-local so a citation moved to another paragraph
+    cannot hide a loss.  Each repair is an explicit, review-required audit edit.
+    """
+    restored = []
+    for p in doc.paras:
+        if p.idx not in expected or p.kind not in ("body", "short", "caption") or p.in_table:
+            continue
+        wanted, raw_forms = expected[p.idx]
+        present, _ = citation_inventory(p.text)
+        missing = wanted - present
+        if not missing:
+            continue
+        additions = []
+        for (author, year), count in sorted(missing.items()):
+            citation = citation_restore_text(raw_forms[(author, year)], author, year)
+            # Preserve any source citation policy already resolved for this run.
+            if suffix_plan:
+                citation = _apply_suffix_plan(citation, suffix_plan, [], [])
+            additions.extend([citation] * count)
+        old = p.text
+        base = old.rstrip()
+        ending = base[-1:] if base[-1:] in ".!?" else ""
+        prefix = base[:-1].rstrip() if ending else base
+        new = "%s %s%s" % (prefix, " ".join(additions), ending)
+        if write_paragraph_text(p.el, new):
+            p.text = new
+            section = source_meta.get(p.idx, (p.section,))[0]
+            edits.append(Edit(new_id(), section, p.idx, 0, "Citation restoration",
+                              "Missing in-text citation restored", old, new, old, new,
+                              "Applied", "citation absent after refinement; restored from uploaded document",
+                              None, None, "Yes"))
+            restored.append(dict(paragraph=p.idx, restored=additions, verification="Pending"))
+    if restored:
+        log("  restored %d missing in-text citation(s) from uploaded document" % sum(len(x["restored"]) for x in restored))
+    return restored
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1310,7 +1374,7 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note):
                 bib=len(ref_paras))
 
 
-def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
+def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_path=None):
     cfg = cfg or Config()
     if cfg.citation_policy not in CITATION_POLICIES:
         raise ValueError("citation_policy must be one of %s" % (CITATION_POLICIES,))
@@ -1319,6 +1383,14 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     gl = cfg.glossary
     doc = Docx(in_path)
     base = os.path.splitext(os.path.basename(in_path))[0]
+    # Snapshot citation identities before any edit.  This is the source of truth for
+    # the final loss check; suffix normalisation still matches by base author-year.
+    source_citations = {}
+    source_sections = {}
+    for p in doc.paras:
+        if p.kind in ("body", "short", "caption") and not p.in_table:
+            source_citations[p.idx] = citation_inventory(p.text)
+            source_sections[p.idx] = (p.section,)
     edits, flags, ids = [], [], [0]
 
     def new_id():
@@ -1470,16 +1542,28 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
 
     # --------------------------- Phase B: model rewrite (targeted) -----------------------------
     if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
+        tone = (cfg.rewrite_tone or "academic").strip().lower()
+        if tone != "academic":
+            raise ValueError("rewrite_tone must be academic")
+
         def wants(j):
             if getattr(backends, "rewrite_all", False):   # Gemini mode: Gemini checks every sentence
                 return len(j.cur.split()) >= 3
             if cfg.intensity == "strong":
                 return len(j.cur.split()) >= 8
+            if not cfg.use_languagetool:
+                return len(j.cur.split()) >= 3
             return (bool(j.lt_open) or len(j.cur.split()) > cfg.long_sentence_words
                     or any(e.status == "Rolled back" for e in j.edits))
         sel = [j for j in jobs if wants(j)]
-        outs = backends.rewrite([j.cur for j in sel], "Fix grammatical errors in this sentence: ",
-                                sections=[para_by_idx[j.pi].section for j in sel])
+        outs = backends.rewrite(
+            [j.cur for j in sel],
+            "Rewrite this sentence in a clear, natural %s tone. Preserve its exact meaning, "
+            "facts, emphasis, numbers, names, citations, and technical terms. Use precise, direct "
+            "scholarly language without adding claims, inflated vocabulary, formulaic transitions, "
+            "or an artificial tone. Keep it one sentence: " % tone,
+            sections=[para_by_idx[j.pi].section for j in sel],
+        )
         for j, o in zip(sel, outs):
             if o and o.strip() != j.cur.strip():
                 j.cand_model = o
@@ -1499,7 +1583,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
             lr = len(j.cand_model.split()) / max(1, len(j.cur.split()))
             wr = word_change_ratio(j.cur, j.cand_model)
             sec = para_by_idx[j.pi].section
-            ed = Edit(new_id(), sec, j.pi, j.si, "Clarity / grammar (model)", "Model rewrite", j.cur, j.cand_model, j.orig)
+            ed = Edit(new_id(), sec, j.pi, j.si, "Academic tone / clarity (model)", "Model rewrite", j.cur, j.cand_model, j.orig)
             if not ok:
                 ed.status, ed.reason = "Rolled back", why
             elif abs(lr - 1) > cfg.max_length_change:
@@ -1652,8 +1736,58 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
             data = new_xml if zi.filename == "word/document.xml" else doc.zin.read(zi.filename)
             zout.writestr(zi, data)
 
+    # --------------------------- Missing in-text citation recovery ------------------------------
+    # Compare the uploaded source with the actual saved DOCX, not the in-memory document.
+    # This catches losses introduced during writeback or trimming.
+    repaired_doc = Docx(out_docx)
+    citation_restorations = restore_missing_intext_citations(
+        repaired_doc, source_citations, source_sections, cfg, edits, new_id, suffix_plan, log)
+    if citation_restorations:
+        # Keep the in-memory document used by later compliance/reporting in sync
+        # with the repaired saved document.
+        repaired_by_idx = {p.idx: p for p in repaired_doc.paras}
+        for row in citation_restorations:
+            p = next((x for x in doc.paras if x.idx == row["paragraph"]), None)
+            if p is not None and row["paragraph"] in repaired_by_idx:
+                p.text = repaired_by_idx[row["paragraph"]].text
+                write_paragraph_text(p.el, p.text)
+        repaired_xml = etree.tostring(repaired_doc.root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        with zipfile.ZipFile(out_docx, "w") as zout:
+            for zi in repaired_doc.zin.infolist():
+                data = repaired_xml if zi.filename == "word/document.xml" else repaired_doc.zin.read(zi.filename)
+                zout.writestr(zi, data)
+
+    # --------------------------- Dual-document citation recovery (optional) ---------------------
+    # Only runs when the caller supplies the original (pre-humanisation) document. Every baseline
+    # citation is accounted for; restorations copy the baseline's own citation text and only
+    # happen where the matched humanised sentence carries the same claim.
+    recovery = None
+    if baseline_path:
+        from engine import citation_recovery as CR
+        base_doc = Docx(baseline_path)
+        cur_doc = Docx(out_docx)
+        rec_rows, rec_repairs, rec_total = CR.analyse(base_doc, cur_doc, backends.st, log)
+        rec_edits, rec_words, rec_changed = CR.apply(base_doc, cur_doc, rec_repairs, new_id, log)
+        if rec_changed:
+            edits.extend(rec_edits)
+            rec_xml = etree.tostring(cur_doc.root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            with zipfile.ZipFile(out_docx, "w") as zout:
+                for zi in cur_doc.zin.infolist():
+                    data = rec_xml if zi.filename == "word/document.xml" else cur_doc.zin.read(zi.filename)
+                    zout.writestr(zi, data)
+        recovery = dict(rows=rec_rows, summary=CR.summarise(rec_rows, rec_total),
+                        words_added=rec_words, paragraphs_changed=rec_changed,
+                        baseline=os.path.basename(baseline_path))
+        log("  citation recovery: %s" % recovery["summary"])
+
     # --------------------------- Citation suffix verification (reopens the saved DOCX) ----------
-    saved_paras = Docx(out_docx).paras
+    saved_doc = Docx(out_docx)
+    saved_paras = saved_doc.paras
+    saved_by_idx = {p.idx: p for p in saved_paras}
+    for row in citation_restorations:
+        wanted = source_citations.get(row["paragraph"], (Counter(), {}))[0]
+        actual = citation_inventory(saved_by_idx.get(row["paragraph"], Para(-1, None, "", False, "")).text)[0]
+        row["verification"] = "Verified in saved DOCX" if not (wanted - actual) else "FAILED: citation still missing in saved DOCX"
     saved_text = "\n".join(p.text for p in saved_paras)
     # In-text citations only: reference-list entries also look like "Author, 2024a" and must not be counted here
     intext_text = "\n".join(p.text for p in saved_paras if p.kind not in ("reference", "heading", "toc"))
@@ -1710,7 +1844,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
     compliance = compute_compliance(doc, cfg, trim, ref_rows, ref_note)
     meta = dict(base=base, variant=variant, changed_paras=changed_paras, body_paras=len(body),
                 backends=dict(backends.status), compliance=compliance, trim=trim,
-                suffix_audit=suffix_rows, compliance_status=compliance_status)
+                suffix_audit=suffix_rows, compliance_status=compliance_status,
+                citation_restorations=citation_restorations, citation_recovery=recovery)
     xlsx = os.path.join(out_dir, base + "_refinement_report.xlsx")
     stats = write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta)
     audit = os.path.join(out_dir, base + "_audit_log.json")
@@ -1719,10 +1854,13 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print):
                        citation_policy=cfg.citation_policy, citation_suffix_counts=suffix_counts,
                        citation_compliance=compliance_status,
                        citation_suffix_audit=suffix_rows, cit_unresolved=ctx.get("cit_unresolved", []),
+                       citation_restorations=citation_restorations,
+                       citation_recovery=recovery,
                        edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags]), f, indent=1, default=str)
     return dict(docx=out_docx, report=xlsx, audit=audit, stats=stats, integrity=integrity, edits=edits,
                 flags=flags, suffix_audit=suffix_rows, suffix_counts=suffix_counts,
-                compliance_status=compliance_status)
+                citation_restorations=citation_restorations, compliance_status=compliance_status,
+                citation_recovery=recovery)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -2048,6 +2186,39 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
                 value="Suggestions only: add a citation only if the source truly supports that sentence.")
 
     # Integrity --------------------------------------------------------------------------------
+    rec = meta.get("citation_recovery")
+    if rec:
+        ws = wb.create_sheet("Citation Recovery")
+        s = rec["summary"]
+        summary_rows = [
+            ["Original citations (baseline)", s["original"]],
+            ["Missing in humanised document", s["missing"]],
+            ["Restored", s["restored"]],
+            ["Preserved", s["preserved"]],
+            ["Corrected", s["corrected"]],
+            ["Misplaced (not moved)", s["misplaced"]],
+            ["Unresolved (review required)", s["unresolved"]],
+            ["Words added by restoration", rec["words_added"]],
+        ]
+        ws.append(["Measure", "Count"])
+        for c in ws[1]:
+            c.font, c.fill = Font(bold=True, color="FFFFFF"), HEAD
+        for r in summary_rows:
+            ws.append(r)
+        ws.append([])
+        ws.append(["Baseline", "Author", "Year", "Outcome", "Similarity", "Reason", "Paragraph (baseline)",
+                   "Paragraph (humanised)", "Raw citation"])
+        for c in ws[ws.max_row]:
+            c.font, c.fill = Font(bold=True, color="FFFFFF"), HEAD
+        for r in rec["rows"]:
+            ws.append([rec["baseline"], r["author"], r["year"], r["outcome"], r.get("sim"), r["reason"],
+                       r["para"], r.get("matched_para"), r["raw"]])
+        for row in ws.iter_rows(min_row=ws.max_row - len(rec["rows"]) + 1):
+            fill = {"preserved": GOOD, "restored": GOOD, "corrected": GOOD, "misplaced": WARN, "unresolved": BAD}
+            row[3].fill = fill.get(row[3].value, PatternFill())
+        for i, w in enumerate([34, 16, 8, 14, 11, 60, 18, 18, 40], 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+
     sheet(wb.create_sheet("Citation Suffix Audit"),
           ["Classification", "Original", "Final", "Matched reference", "Detected style", "Applied policy",
            "Reason", "Location", "Verification"],

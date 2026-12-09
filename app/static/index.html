@@ -36,8 +36,11 @@
   <p class="sub">Upload a Word (.docx) file, get back the refined version.</p>
 
   <div class="card">
-    <label for="file">Assignment (.docx)</label>
+    <label for="file">After Humanisation (Humanised .docx)</label>
     <input id="file" type="file" accept=".docx">
+
+    <label for="baseline" style="margin-top:12px">Before Humanisation (Original .docx) <span class="sub">optional: restores missing citations</span></label>
+    <input id="baseline" type="file" accept=".docx">
 
     <details style="margin-top:12px">
       <summary>Options</summary>
@@ -56,6 +59,12 @@
             <option value="light">Light</option>
             <option value="medium" selected>Medium</option>
             <option value="strong">Strong</option>
+          </select>
+        </div>
+        <div>
+          <label for="tone">Writing tone</label>
+          <select id="tone">
+            <option value="academic" selected>Academic</option>
           </select>
         </div>
       </div>
@@ -82,7 +91,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const fileInput = $("file"), go = $("go"), status = $("status"), downloads = $("downloads");
+const fileInput = $("file"), baselineInput = $("baseline"), go = $("go"), status = $("status"), downloads = $("downloads");
 // Filled in by the server (UI_API_KEY). Not typed by visitors.
 const KEY = "__UI_KEY__";
 
@@ -111,11 +120,16 @@ go.addEventListener("click", async () => {
     const options = {
       english: $("english").value,
       intensity: $("intensity").value,
+      rewrite_tone: $("tone").value,
       word_limit: parseInt($("wordLimit").value, 10) || 3000,
       check_references: $("refs").value === "true",
     };
     const form = new FormData();
     form.append("file", file, file.name);
+    if (baselineInput.files.length) {
+      const base = baselineInput.files[0];
+      form.append("baseline", base, base.name);
+    }
     form.append("options", JSON.stringify(options));
 
     say("Uploading " + file.name + " ...");
@@ -137,10 +151,18 @@ go.addEventListener("click", async () => {
     }
 
     const s = job.stats || {};
+    const rc = s.citation_recovery;
+    let recText = "";
+    if (rc) {
+      recText = "\n\nCitation recovery (original " + rc.original + "):" +
+        "\n  Restored: " + rc.restored + "   Preserved: " + rc.preserved +
+        "\n  Corrected: " + rc.corrected + "   Misplaced: " + rc.misplaced +
+        "\n  Unresolved (review): " + rc.unresolved + "   Missing in humanised: " + rc.missing;
+    }
     say("Done.\nEdits applied: " + (s.edits_applied ?? "-") +
         "\nEdits needing review: " + (s.edits_need_review ?? "-") +
         "\nWords: " + (s.words_before ?? "-") + " -> " + (s.words_after ?? "-") +
-        "\nFormat check: " + (s.format_integrity ?? "-"), "ok");
+        "\nFormat check: " + (s.format_integrity ?? "-") + recText, "ok");
 
     const base = "/api/jobs/" + jid;
     const links = [

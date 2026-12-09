@@ -1,0 +1,172 @@
+"""Dual-document citation recovery.
+
+Compares a baseline DOCX (the original, before humanisation) with the humanised DOCX,
+sentence by sentence, and accounts for every citation found in the baseline. Each one is
+classified as preserved, misplaced, corrected, restored or unresolved.
+
+A citation is restored only when:
+  * the humanised sentence that carries the same claim is matched with similarity >= SIM_RESTORE
+    (sentence embeddings, all-MiniLM-L6-v2 by default), and
+  * the citation is absent from that sentence, and absent from the whole humanised document.
+
+Nothing is invented: a restored citation is the baseline's own citation text. Uncertain matches
+(SIM_MATCH <= similarity < SIM_RESTORE) are reported as unresolved, never restored.
+If the sentence model is unavailable, no restoration happens at all.
+"""
+import re
+from collections import Counter
+
+from .refine_engine import (Edit, citation_restore_text, parse_text_citations, split_sentences,
+                            write_paragraph_text)
+
+SIM_MATCH = 0.55    # below this no humanised sentence is taken to carry the baseline claim
+SIM_RESTORE = 0.80  # at or above this the matched claim is treated as consistent
+OUTCOMES = ("preserved", "misplaced", "corrected", "restored", "unresolved")
+
+
+def _count_all(sents):
+    """Total occurrences of each (author, year) across a list of sentence tuples."""
+    c = Counter()
+    for item in sents:
+        t = item[-1]
+        c.update((a, y) for a, y, _ in parse_text_citations(t))
+    return c
+
+
+def _body_paras(doc):
+    return [p for p in doc.paras if p.kind in ("body", "short", "caption") and not p.in_table]
+
+
+def _sentences(doc):
+    """(para_idx, sent_idx, start, end, text) for every sentence in editable prose."""
+    out = []
+    for p in _body_paras(doc):
+        for si, (s, e) in enumerate(split_sentences(p.text)):
+            out.append((p.idx, si, s, e, p.text[s:e]))
+    return out
+
+
+def analyse(base, cur, st, log=print):
+    """Classify every baseline citation against the current document.
+
+    Returns a list of dicts, one per baseline citation, with ``outcome`` in OUTCOMES, plus the
+    planned repairs keyed by (paragraph, sentence). Does not modify ``cur``.
+    """
+    base_sents = [(pi, si, t) for pi, si, _, _, t in _sentences(base) if parse_text_citations(t)]
+    base_sents_full = _sentences(base)
+    cur_sents = _sentences(cur)
+    cur_para_text = {p.idx: p.text for p in _body_paras(cur)}
+    results = []
+    repairs = {}          # (para, sent) -> {"restore": [(a, y, raw)], "correct": [(wrong_y, a, y, raw)]}
+
+    if not base_sents:
+        return results, repairs, 0
+    if st is None or not cur_sents:
+        for pi, si, t in base_sents:
+            for a, y, raw in parse_text_citations(t):
+                results.append(dict(para=pi, sent=si, author=a, year=y, raw=raw, outcome="unresolved",
+                                    similarity=None, reason="sentence model unavailable; nothing restored"))
+        return results, repairs, len(base_sents)
+
+    import numpy as np
+    enc_b = st.encode([t for *_, t in base_sents], convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
+    enc_c = st.encode([c[4] for c in cur_sents], convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
+    sims = np.asarray(enc_b) @ np.asarray(enc_c).T
+    claimed = set()       # (para, sent, author, year) already planned for restoration
+    cur_total = _count_all(cur_sents)
+    base_total = _count_all(base_sents_full)
+
+    for bi, (pi, si, t) in enumerate(base_sents):
+        j = int(np.argmax(sims[bi]))
+        sim = float(sims[bi, j])
+        cpi, csi, _, _, ctext = cur_sents[j]
+        here = Counter((a, y) for a, y, _ in parse_text_citations(ctext))
+        for a, y, raw in parse_text_citations(t):
+            row = dict(para=pi, sent=si, author=a, year=y, raw=raw, sim=round(sim, 3),
+                       matched_para=cpi, matched_sent=csi)
+            if here[(a, y)] > 0:
+                here[(a, y)] -= 1
+                row.update(outcome="preserved", reason="present in the matched humanised sentence")
+            elif sim < SIM_MATCH:
+                row.update(outcome="unresolved", reason="no humanised sentence carries this claim")
+            elif sim < SIM_RESTORE:
+                row.update(outcome="unresolved", reason="uncertain claim match; not restored")
+            elif cur_total[(a, y)] >= base_total[(a, y)]:
+                # the document still has as many copies as the baseline, so this one moved rather than vanished
+                row.update(outcome="misplaced", reason="citation sits in a different humanised sentence; not moved")
+            else:
+                wrong = [yy for aa, yy in here if aa == a and yy != y and here[(aa, yy)] > 0]
+                key = (cpi, csi)
+                if len(wrong) == 1 and (cpi, csi, a, y) not in claimed:
+                    claimed.add((cpi, csi, a, y))
+                    repairs.setdefault(key, {"restore": [], "correct": []})["correct"].append((wrong[0], a, y, raw))
+                    here[(a, wrong[0])] -= 1
+                    row.update(outcome="corrected", reason="year differs from baseline; replaced with baseline citation",
+                               wrong_year=wrong[0])
+                elif len(wrong) > 1:
+                    row.update(outcome="unresolved", reason="several conflicting years for this author")
+                elif (cpi, csi, a, y) in claimed:
+                    row.update(outcome="unresolved", reason="two baseline sentences matched the same humanised sentence")
+                else:
+                    claimed.add((cpi, csi, a, y))
+                    repairs.setdefault(key, {"restore": [], "correct": []})["restore"].append((a, y, raw))
+                    row.update(outcome="restored", reason="claim matched (similarity %.2f); citation absent" % sim)
+            results.append(row)
+    return results, repairs, len(base_sents)
+
+
+def _rewrite_sentence(text, restore, correct):
+    for wrong_y, a, y, raw in correct:
+        # Replace only the wrong year inside the citation for this author, never a bare number.
+        pat = re.compile(r"(\b%s\b[^()\[\]]{0,40}?)\b%s([a-z]?)\b" % (re.escape(a), re.escape(wrong_y)))
+        text, n = pat.subn(lambda m: m.group(1) + y + m.group(2), text, count=1)
+        if n == 0:
+            raise ValueError("could not locate %s %s in sentence" % (a, wrong_y))
+    if restore:
+        base = text.rstrip()
+        ending = base[-1:] if base[-1:] in ".!?" else ""
+        prefix = base[:-1].rstrip() if ending else base
+        forms = [citation_restore_text(raw, a, y) for a, y, raw in restore]
+        text = "%s %s%s" % (prefix, " ".join(forms), ending)
+    return text
+
+
+def apply(base, cur, repairs, new_id, log=print):
+    """Write the planned repairs into ``cur`` (paragraphs keep their runs and formatting)."""
+    edits, restored_words, changed = [], 0, 0
+    by_para = {}
+    for (pi, si), plan in repairs.items():
+        by_para.setdefault(pi, []).append((si, plan))
+    spans = {(pi, si): (s, e, t) for pi, si, s, e, t in _sentences(cur)}
+    section_of = {p.idx: p.section for p in cur.paras}
+    for pi, items in by_para.items():
+        p = next((x for x in cur.paras if x.idx == pi), None)
+        if p is None:
+            continue
+        text = p.text
+        for si, plan in sorted(items, key=lambda x: -spans[(pi, x[0])][0]):
+            s, e, sent = spans[(pi, si)]
+            new_sent = _rewrite_sentence(sent, plan["restore"], plan["correct"])
+            if new_sent == sent:
+                continue
+            restored_words += max(0, len(new_sent.split()) - len(sent.split()))
+            text = text[:s] + new_sent + text[e:]
+            edits.append(Edit(new_id(), section_of.get(pi, ""), pi, si, "Citation recovery",
+                              "Baseline citation restored/corrected", sent, new_sent, sent, new_sent,
+                              "Applied", "recovered from the original document; claim matched on meaning",
+                              None, None, "Yes"))
+        if text != p.text and write_paragraph_text(p.el, text):
+            p.text = text
+            changed += 1
+    if changed:
+        log("  citation recovery: %d paragraph(s) updated from the original document" % changed)
+    return edits, restored_words, changed
+
+
+def summarise(results, total_base):
+    c = Counter(r["outcome"] for r in results)
+    counts = {k: c.get(k, 0) for k in OUTCOMES}
+    counts["original"] = len(results)
+    counts["missing"] = counts["misplaced"] + counts["corrected"] + counts["restored"] + counts["unresolved"]
+    counts["sentences_with_citations"] = total_base
+    return counts

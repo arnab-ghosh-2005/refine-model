@@ -106,9 +106,17 @@ class Worker:
         try:
             overrides = job.get("options") or {}
             cfg = Config(**overrides)
-            # Rewriting and prose humanization are intentionally disabled server-side.
-            # Client job options cannot re-enable either path.
-            cfg.use_model_rewrite = False
+            # Rewriting and prose humanization are controlled server-side.
+            # Prose humanization remains disabled; rewriting uses the configured backend.
+            cfg.use_model_rewrite = os.getenv("USE_MODEL_REWRITE", "true").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+            cfg.use_languagetool = os.getenv("USE_LANGUAGETOOL", "false").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+            cfg.rewrite_model = os.getenv("REWRITE_MODEL", "google/flan-t5-base").strip()
+            cfg.rewrite_tone = "academic"
+            cfg.model_batch_size = int(os.getenv("MODEL_BATCH_SIZE", "4"))
             cfg.humanize_edits = False
             in_path = os.path.join(self.store.dir(jid), "input.docx")
             out_dir = os.path.join(self.store.dir(jid), "output")
@@ -118,8 +126,15 @@ class Worker:
                 logs.append(" ".join(str(x) for x in a))
                 job["log"] = logs[-200:]
 
-            res = refine_file(in_path, out_dir, cfg, self.backends, log)
-            job["stats"] = res["stats"]
+            baseline_path = None
+            if job.get("baseline"):
+                baseline_path = os.path.join(self.store.dir(jid), "baseline.docx")
+            res = refine_file(in_path, out_dir, cfg, self.backends, log, baseline_path=baseline_path)
+            job["stats"] = dict(res["stats"])
+            audit_rec = res.get("citation_recovery")
+            if audit_rec:
+                job["stats"]["citation_recovery"] = audit_rec.get("summary")
+                job["stats"]["citation_recovery_words_added"] = audit_rec.get("words_added")
             job["integrity"] = res["integrity"]
             job["files"] = {
                 "docx": os.path.relpath(res["docx"], self.store.dir(jid)),

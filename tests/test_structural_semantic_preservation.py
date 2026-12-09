@@ -43,7 +43,8 @@ SURVEY = ("According to Alwhaibi (2023), national survey results from the United
           "and anxiety significantly reduced physical functioning among older adults.")
 
 
-def run(body, mapping=None, refs=REFS, headings=None):
+def run(body, mapping=None, refs=REFS, headings=None, intensity="strong",
+        use_model_rewrite=False, backends=None):
     tmp = tempfile.mkdtemp()
     src = os.path.join(tmp, "in.docx")
     d = Document()
@@ -55,8 +56,10 @@ def run(body, mapping=None, refs=REFS, headings=None):
         d.add_paragraph(r)
     d.save(src)
     cfg = E.Config(check_references=False, min_citations=0, min_verified_sources=0,
-                   use_languagetool=False, intensity="strong", citation_policy="STANDARD")
-    r = E.refine_file(src, tempfile.mkdtemp(), cfg, MockModel(mapping), log=lambda *a: None)
+                   use_languagetool=False, use_model_rewrite=use_model_rewrite,
+                   intensity=intensity, citation_policy="STANDARD")
+    r = E.refine_file(src, tempfile.mkdtemp(), cfg, backends or MockModel(mapping),
+                      log=lambda *a: None)
     doc = Document(r["docx"])
     return r, [p.text for p in doc.paragraphs], doc
 
@@ -67,8 +70,27 @@ def applied_text(r):
 
 class StructuralAndSemanticPreservation(unittest.TestCase):
 
+    def test_medium_without_languagetool_sends_sentences_for_academic_rewrite(self):
+        sentence = ("The results show that access to reliable public transport improves employment "
+                    "opportunities for residents in rural communities.")
+
+        class RecordingModel(MockModel):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def rewrite(self, sents, prompt, sections=None):
+                self.calls.append((list(sents), prompt))
+                return list(sents)
+
+        model = RecordingModel()
+        run([sentence], intensity="medium", use_model_rewrite=True, backends=model)
+
+        self.assertTrue(any(sentence in sents for sents, _ in model.calls))
+        self.assertTrue(any("natural academic tone" in prompt for _, prompt in model.calls))
+
     # Model rewrite is disabled by default: a configured backend must never be called.
-    def test_00_model_rewrite_disabled_by_default(self):
+    def test_00_model_rewrite_enabled_by_default(self):
         class CountingModel(MockModel):
             def __init__(self):
                 super().__init__()
@@ -90,9 +112,9 @@ class StructuralAndSemanticPreservation(unittest.TestCase):
         cfg = E.Config(check_references=False, min_citations=0, min_verified_sources=0,
                        use_languagetool=False)
         E.refine_file(src, tempfile.mkdtemp(), cfg, model, log=lambda *a: None)
-        self.assertFalse(cfg.use_model_rewrite)
+        self.assertTrue(cfg.use_model_rewrite)  # rewrite is enabled by default (academic tone)
         self.assertFalse(cfg.humanize_edits)
-        self.assertEqual(model.calls, 0)
+        self.assertGreater(model.calls, 0)  # the default pipeline now calls the rewrite model
 
     # 1. separate paragraphs stay separate, in order, with the same count
     def test_01_separate_paragraphs_remain_separate(self):

@@ -31,7 +31,7 @@ state = {}
 
 # Options a client may set. Model names and runtime switches stay server-side.
 ALLOWED_OPTIONS = {
-    "english", "intensity", "use_languagetool", "use_nli",
+    "english", "intensity", "rewrite_tone", "use_languagetool", "use_nli",
     "sim_threshold_model", "sim_threshold_rule", "nli_threshold", "max_word_change_ratio",
     "max_length_change", "substantial_ratio", "min_body_words", "edit_tables", "glossary",
     "long_sentence_words", "word_limit", "word_tolerance", "trim_to_limit", "word_count_offset",
@@ -59,30 +59,28 @@ def _env_flag(name, default):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Server-side switches for the heavy components (env vars, default on).
-    # Turn LanguageTool off on hosts without Java (e.g. Render's Python runtime);
-    # turn the rewrite model off on small instances (it needs ~3 GB RAM).
+    # Turn LanguageTool off on hosts without Java (e.g. Render's Python runtime).
+    # The rewrite backend uses a local Hugging Face Transformers model.
     cfg = Config(
         use_languagetool=_env_flag("USE_LANGUAGETOOL", True),
-        use_model_rewrite=False,
+        use_model_rewrite=_env_flag("USE_MODEL_REWRITE", True),
         humanize_edits=False,
         use_nli=_env_flag("USE_NLI", True),
+        rewrite_model=os.getenv("REWRITE_MODEL", "google/flan-t5-base").strip(),
+        rewrite_tone="academic",
+        model_batch_size=int(os.getenv("MODEL_BATCH_SIZE", "4")),
     )
     log = lambda *a: print(*a, flush=True)
-    if os.getenv("ENGINE", "notebook").strip().lower() == "gemini":
-        # Gemini-only mode: no torch, no model downloads. Needs GEMINI_API_KEY.
-        from engine.gemini_backend import GeminiBackends
-        backends = GeminiBackends(cfg, log=log).load()
-    elif os.getenv("ENGINE", "llm").strip().lower() == "llm":
-        # External gateway (e.g. Claude Sonnet via proxy). Needs LLM_BASE_URL, LLM_API_KEY, LLM_MODEL.
-        from engine.llm_backend import LLMBackends
-        backends = LLMBackends(cfg, log=log).load()
-    else:
-        backends = Backends(cfg, log=log).load()
-        if cfg.intensity != "light" and (cfg.use_languagetool or cfg.use_model_rewrite) and not (
-            backends.status.get("LanguageTool grammar", "").startswith("OK")
-            or backends.status.get("grammar / clarity model", "").startswith("OK")
-        ):
-            raise RuntimeError("No grammar engine loaded: %s" % backends.status)
+    engine = os.getenv("ENGINE", "transformers").strip().lower()
+    if engine != "transformers":
+        raise RuntimeError("Unsupported ENGINE=%r; use ENGINE=transformers" % engine)
+    backends = Backends(cfg, log=log).load()
+    if cfg.intensity != "light" and (cfg.use_languagetool or cfg.use_model_rewrite) and not (
+        backends.status.get("LanguageTool grammar", "").startswith("OK")
+        or backends.status.get("grammar / clarity model", "").startswith("OK")
+    ):
+        log("WARNING: local model unavailable; service will run with deterministic fallbacks:",
+            backends.status)
     store = J.JobStore(settings.data_dir)
     # Jobs run in parallel threads that share the loaded models (one copy in RAM).
     # Raise MAX_CONCURRENT_JOBS only if memory allows; each running job adds working memory.
@@ -137,11 +135,14 @@ def health():
 # ----------------------------------------------------------------------------- jobs
 @app.post("/api/jobs", status_code=202)
 async def create_job(
-    file: UploadFile = File(..., description="Assignment .docx to refine"),
+    file: UploadFile = File(..., description="Assignment .docx to refine (after humanisation)"),
+    baseline: UploadFile | None = File(None, description="Optional original .docx before humanisation; enables citation recovery"),
     options: str = Form("{}", description='Optional JSON object, e.g. {"english": "UK", "intensity": "medium"}'),
 ):
     if not (file.filename or "").lower().endswith(".docx"):
         raise HTTPException(400, "only .docx files are accepted")
+    if baseline is not None and baseline.filename and not baseline.filename.lower().endswith(".docx"):
+        raise HTTPException(400, "the original document must be a .docx file")
     try:
         opts = json.loads(options or "{}")
     except json.JSONDecodeError:
@@ -151,6 +152,8 @@ async def create_job(
     unknown = set(opts) - ALLOWED_OPTIONS
     if unknown:
         raise HTTPException(400, "unknown option(s): %s" % ", ".join(sorted(unknown)))
+    if opts.get("rewrite_tone", "academic") != "academic":
+        raise HTTPException(400, "rewrite_tone is fixed to academic")
     try:
         Config(**opts)
     except TypeError as e:
@@ -168,7 +171,18 @@ async def create_job(
     os.makedirs(store.dir(jid), exist_ok=True)
     with open(os.path.join(store.dir(jid), "input.docx"), "wb") as f:
         f.write(data)
+    has_baseline = False
+    if baseline is not None and baseline.filename:
+        bdata = await baseline.read(limit + 1)
+        if len(bdata) > limit:
+            raise HTTPException(413, "original document larger than %d MB" % settings.max_upload_mb)
+        if not bdata.startswith(DOCX_MAGIC):
+            raise HTTPException(400, "original document is not a valid .docx (zip) container")
+        with open(os.path.join(store.dir(jid), "baseline.docx"), "wb") as f:
+            f.write(bdata)
+        has_baseline = True
     job = J.new_job(jid, opts, file.filename)
+    job["baseline"] = has_baseline
     store.save(job)
     store.prune(settings.max_jobs_kept)
     worker.submit(jid)

@@ -14,7 +14,7 @@ HTTP service wrapping the notebook's engine (`engine/`, extracted unchanged from
 
 ## Run
 
-Requirements: Python 3.11 or newer, Java 17 (needed by LanguageTool), internet access on the first start (the models download from HuggingFace, about 1-2 GB, then are cached).
+Requirements: Python 3.11 or newer, Java 17 (needed by LanguageTool), and internet access on the first start. The local open source Hugging Face model `google/flan-t5-base` is downloaded once, cached locally, and then used to rewrite eligible sentences in the generated refined DOCX in an academic tone.
 
 ```powershell
 # Windows PowerShell, from the service folder
@@ -133,9 +133,16 @@ The allowed option names are listed in `ALLOWED_OPTIONS` in `app/main.py`. Their
 | `MAX_JOBS_KEPT` | `500` | older finished jobs are deleted beyond this |
 | `CORS_ORIGINS` | empty | comma-separated browser origins allowed to call the API |
 | `DOWNLOAD_FILE` | `docx` | what `/download` returns: `docx`, `report` or `audit` |
+| `ENGINE` | `transformers` | only supported local rewrite backend |
+| `REWRITE_MODEL` | `google/flan-t5-base` | open-source Hugging Face instruction rewrite model |
+| `MODEL_BATCH_SIZE` | `4` | sentences generated per local model batch; keep low on 4 GB RAM |
+| `USE_MODEL_REWRITE` | `true` | enables the local rewrite and meaning-check paths |
+| `USE_LANGUAGETOOL` | `false` | leave grammar-tool checks off; with model rewriting enabled, eligible sentences receive academic-tone rewriting |
 
 ## Operational notes
 
+- **Local rewrite model for a 4 GB Linux host.** Set `ENGINE=transformers`, `REWRITE_MODEL=google/flan-t5-base`, `MODEL_BATCH_SIZE=4`, and `MAX_CONCURRENT_JOBS=1`. The model downloads once from Hugging Face and then runs locally.
+- **ngrok setup.** Expose only the FastAPI service: `ngrok http 8000`. Set `API_KEYS` in the service environment and send `X-API-Key` with requests.
 - **One job at a time.** Models are heavy and not thread-safe, so jobs run in a queue on a single worker. Clients should submit and poll rather than wait. To handle more load, run a second copy on another port or machine, each with its own `DATA_DIR`, behind a load balancer.
 - **Jobs survive restarts.** Pending jobs are re-queued at startup.
 - **Crossref lookups need outbound internet.** If blocked, set `check_references: false` per job.

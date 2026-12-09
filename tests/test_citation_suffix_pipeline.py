@@ -195,6 +195,41 @@ class SuffixPipelineTests(unittest.TestCase):
         self.assertTrue(removed)
         self.assertTrue(all(a["verification"] == "Verified in saved DOCX" for a in removed), removed)
 
+    # 14. a source citation lost from a saved paragraph is restored and logged for review
+    def test_14_missing_intext_citation_restored_from_source(self):
+        source = "Battery growth is reported across the region (Buckley et al., 2023a) today."
+        missing = "Battery growth is reported across the region today."
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "saved.docx")
+        make_doc(path, [missing], REFS_BASE)
+        saved = E.Docx(path)
+        expected = {1: E.citation_inventory(source)}
+        edits, ids = [], [0]
+        def new_id():
+            ids[0] += 1
+            return ids[0]
+        restored = E.restore_missing_intext_citations(
+            saved, expected, {1: ("1. Introduction",)}, E.Config(), edits, new_id, log=lambda *a: None)
+        self.assertEqual(len(restored), 1)
+        self.assertIn("(Buckley et al., 2023a)", saved.paras[1].text)
+        self.assertEqual(restored[0]["restored"], ["(Buckley et al., 2023a)"])
+        self.assertTrue(edits[0].review == "Yes")
+
+    # 15. normalising 2023a to 2023 is not considered a lost citation
+    def test_15_suffix_normalisation_is_not_restored(self):
+        source = "Battery growth is reported across the region (Buckley et al., 2023a) today."
+        normalized = "Battery growth is reported across the region (Buckley et al., 2023) today."
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "saved.docx")
+        make_doc(path, [normalized], REFS_BASE)
+        saved = E.Docx(path)
+        edits = []
+        restored = E.restore_missing_intext_citations(
+            saved, {1: E.citation_inventory(source)}, {1: ("1. Introduction",)}, E.Config(), edits,
+            lambda: 1, log=lambda *a: None)
+        self.assertEqual(restored, [])
+        self.assertEqual(edits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

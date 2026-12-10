@@ -1,0 +1,155 @@
+"""Context-aware correction of awkward, informal or repeated sentence openers.
+
+Deterministic and model-free. A suggestion changes only the opening word(s) of one sentence and
+keeps the rest of the sentence unchanged. The caller must still pass every candidate through its
+own meaning gate (citations, numbers, negation, qualifiers).
+
+Rules:
+  * Valid academic openers are left alone. An opener is considered only when it is informal
+    (And / But / So / Also) or a transition already used earlier in the same paragraph.
+  * A change is proposed only when the surrounding context supports it. Otherwise the case is
+    returned as a 'reject' suggestion with a reason, and the text is not changed.
+"""
+import re
+
+TRANSITIONS = {"however", "therefore", "thus", "consequently", "moreover", "furthermore", "additionally",
+               "similarly", "conversely", "nevertheless", "nonetheless", "in contrast", "as a result"}
+CONTRAST_SET = {"however", "nevertheless", "nonetheless", "conversely", "in contrast"}
+CAUSAL_SET = {"therefore", "thus", "consequently", "as a result"}
+
+# Causal replacements for "So". Contrastive words must never be used here.
+CAUSAL_ALTERNATIVES = ["consequently", "therefore", "as a result", "thus"]
+# Contrastive replacements for "But". Causal or additive words must never be used here.
+CONTRAST_ALTERNATIVES = ["however", "nevertheless", "in contrast", "conversely"]
+# Additive replacements for repeated additive transitions (Moreover / Furthermore / Additionally).
+ADDITIVE_ALTERNATIVES = ["in addition", "additionally", "furthermore", "moreover"]
+
+CONTRAST_CUE = re.compile(r"\b(?:not|never|although|rather than|instead|whereas|unlike|despite|yet|while)\b", re.I)
+CAUSE_CUE = re.compile(r"\b(?:because|since|due to|as a result|leads? to|led to|results? in|cause[sd]?|"
+                       r"therefore|hence)\b", re.I)
+# Sentence-initial function words that are lower-cased when a transition is put in front of them.
+_DETERMINERS = {"the", "this", "these", "that", "those", "it", "they", "there", "such", "their", "its",
+                "a", "an", "some", "many", "most", "other", "both", "his", "her", "our", "we"}
+
+_LEAD_RX = re.compile(r"^(?P<word>[A-Za-z]+)(?P<gap>,?\s+)(?P<rest>[\s\S]*)$")
+_PHRASES = ("in contrast", "as a result")
+
+
+def _cap(w):
+    return w[:1].upper() + w[1:]
+
+
+def _decap_first(rest):
+    """Lower-case the first word only when it is a common determiner or pronoun (not a proper noun)."""
+    m = re.match(r"([A-Za-z]+)", rest)
+    if not m:
+        return rest
+    w = m.group(1)
+    if w.lower() in _DETERMINERS and w[:1].isupper() and w != w.upper():
+        return w.lower() + rest[len(w):]
+    return rest
+
+
+def _lead(sentence):
+    s = sentence.strip()
+    low = s.lower()
+    for ph in _PHRASES:
+        if low.startswith(ph) and (len(s) == len(ph) or not s[len(ph)].isalpha()):
+            rest = s[len(ph):].lstrip(" ,")
+            return ph, s[:len(ph)], rest
+    m = _LEAD_RX.match(s)
+    if not m:
+        return None
+    return m.group("word").lower(), m.group("word"), m.group("rest")
+
+
+def _seen_openers(prior_sentences):
+    seen = {}
+    for s in prior_sentences:
+        lead = _lead(s)
+        if lead:
+            seen[lead[0]] = seen.get(lead[0], 0) + 1
+    return seen
+
+
+def suggest(sentence, prior_sentences=()):
+    """Return a suggestion dict for ``sentence``, or None when its opener is fine.
+
+    ``prior_sentences`` are the earlier sentences of the same paragraph, in order.
+    action "replace": keys old_opener, new_opener, candidate, reason.
+    action "reject":  key reason (a case was noticed but no safe change was made).
+    """
+    lead = _lead(sentence)
+    if not lead:
+        return None
+    lw, raw, rest = lead
+    if not rest.strip():
+        return None
+    seen = _seen_openers(prior_sentences)
+    prev_context = " ".join(prior_sentences[-1:])  # immediately preceding sentence, for causal/contrast cues
+
+    # 1. Informal connectives.
+    if lw == "also":
+        if seen.get("also", 0) == 0:
+            return None   # a first "Also" is acceptable
+        return {"action": "replace", "old_opener": raw, "new_opener": "", "reason": "repeated 'Also' opener",
+                "candidate": _cap(rest)}
+
+    if lw == "and":
+        # Clause-initial "And" after a full sentence is informal; drop it and capitalise the remainder.
+        return {"action": "replace", "old_opener": raw, "new_opener": "", "reason": "informal 'And' opener",
+                "candidate": _cap(rest)}
+
+    if lw == "but":
+        if not (CONTRAST_CUE.search(rest) or CONTRAST_CUE.search(prev_context)):
+            return {"action": "reject", "reason": "'But' opener with no clear contrast in the sentence or previous sentence; kept"}
+        alt = next((c for c in CONTRAST_ALTERNATIVES if seen.get(c, 0) == 0), None)
+        if alt is None:
+            return {"action": "reject", "reason": "'But' opener; no unused contrast transition available"}
+        return {"action": "replace", "old_opener": raw, "new_opener": _cap(alt) + ",",
+                "candidate": _cap(alt) + ", " + _decap_first(rest), "reason": "informal 'But' opener; contrast supported by context"}
+
+    if lw == "so":
+        if not (CAUSE_CUE.search(prev_context) or CAUSE_CUE.search(rest)):
+            return {"action": "reject", "reason": "'So' opener with no causal link in context; kept"}
+        alt = next((c for c in CAUSAL_ALTERNATIVES if seen.get(c, 0) == 0), None)
+        if alt is None:
+            return {"action": "reject", "reason": "'So' opener; no unused causal transition available"}
+        return {"action": "replace", "old_opener": raw, "new_opener": _cap(alt) + ",",
+                "candidate": _cap(alt) + ", " + _decap_first(rest), "reason": "informal 'So' opener; causal link supported by context"}
+
+    # 2. Repeated transitions within one paragraph: swap for an unused transition of the same family.
+    if lw in TRANSITIONS and seen.get(lw, 0) >= 1:
+        if lw in CONTRAST_SET:
+            family = CONTRAST_ALTERNATIVES
+        elif lw in CAUSAL_SET:
+            family = CAUSAL_ALTERNATIVES
+        else:
+            family = ADDITIVE_ALTERNATIVES
+        alt = next((c for c in family if c != lw and seen.get(c, 0) == 0), None)
+        if alt is None:
+            return {"action": "reject", "reason": "repeated '%s' opener; no unused alternative of the same kind" % raw}
+        return {"action": "replace", "old_opener": raw, "new_opener": _cap(alt) + ",",
+                "candidate": _cap(alt) + ", " + _decap_first(rest), "reason": "repeated '%s' opener" % raw}
+
+    # 3. Dangling or ambiguous openers are reported, never rewritten.
+    if lw == "being":
+        return {"action": "reject", "reason": "'Being' opener may dangle; the main clause subject is needed to fix it"}
+    if lw == "since":
+        # "Since" + a clause with a verb and a comma after it is usually causal; "Since <date/year>" is temporal.
+        temporal = re.match(r"(?:\d{4}|the\s+(?:19|20)\d{2}|(?:january|february|march|april|may|june|july|august|"
+                            r"september|october|november|december)\b)", rest, re.I)
+        no_cause = not CAUSE_CUE.search(rest)
+        no_comma = "," not in rest[:80]
+        if temporal or (no_cause and no_comma):
+            return {"action": "reject", "reason": "'Since' may be temporal rather than causal; kept"}
+        return None
+    return None
+
+
+def apply_suggestion(suggestion):
+    """Return the full replacement sentence for a 'replace' suggestion, otherwise None."""
+    if not suggestion or suggestion.get("action") != "replace":
+        return None
+    cand = suggestion.get("candidate", "").strip()
+    return cand or None

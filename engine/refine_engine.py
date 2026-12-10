@@ -31,6 +31,11 @@ from dataclasses import asdict, dataclass, field
 
 from lxml import etree
 
+try:  # package import (uvicorn: engine.refine_engine) or flat import (tests with engine/ on sys.path)
+    from . import opener_correction
+except ImportError:
+    import opener_correction  # deterministic, no model
+
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
@@ -66,8 +71,9 @@ class Config:
     long_sentence_words: int = 40
     model_batch_size: int = 16
     # --- assignment rules (word limit / references) ---
-    word_limit: int = 3000              # assignment word limit; allowed range = limit +/- word_tolerance
-    word_tolerance: float = 0.10
+    word_limit: int = 3000              # assignment word limit; allowed range = limit +/- word_tolerance_words
+    word_tolerance_words: int = 20      # absolute tolerance in body words (the brief's +/-20)
+    word_tolerance: float | None = None  # legacy: a fraction (e.g. 0.10). Only used when explicitly set.
     trim_to_limit: bool = True          # remove low-value sentences when the text is above the range
     word_count_offset: int = 0          # add/subtract to match how your platform counts (e.g. -150)
     platform_word_count: int = 0        # optional: the count your platform shows for THIS document (sets the offset)
@@ -77,6 +83,7 @@ class Config:
     check_references: bool = True       # look every reference up on Crossref (needs internet)
     crossref_email: str = ""            # optional, makes Crossref treat you as a polite user
     citation_policy: str = "AUTO"       # AUTO | STANDARD | NO_SUFFIX (see CITATION_POLICIES)
+    opener_correction: bool = True      # context-aware rewrite of informal / repeated sentence openers
 
 
 # ----------------------------------------------------------------------------------------------
@@ -408,8 +415,44 @@ def rule_spelling(s, cfg, ctx):
     return out
 
 
+LINKING_ADVERB_RX = re.compile(r"^(\s*)(However|Therefore|Consequently|Moreover|Furthermore|Thus|Hence)(\s+)(?=[A-Za-z])")
+
+
+NEUTRAL_COMPONENT = {
+    "meaning similarity": "Meaning check",
+    "NLI meaning check": "Meaning check (secondary)",
+    "LanguageTool grammar": "Grammar check",
+    "grammar / clarity model": "Clarity editor",
+}
+
+
+def _neutral_status(v):
+    """User-facing status only: never a provider, model or library name."""
+    return "Active" if str(v).startswith("OK") else "Not active"
+
+
+def rule_academic_style(s, cfg, ctx):
+    """High-precision academic-style fixes. Each entry is a fixed, unambiguous replacement."""
+    if cfg.intensity == "light":
+        return []
+    out = []
+    for m in re.finditer(r"\boutside of\b", s, flags=re.I):
+        rep = "outside" if m.group(0).islower() else "Outside"
+        out.append((m.start(), m.end(), rep, "Wordy phrase: 'outside of' -> 'outside'"))
+    for m in re.finditer(r"\bdecision making\b", s, flags=re.I):
+        rep = "decision-making" if m.group(0).islower() else "Decision-making"
+        out.append((m.start(), m.end(), rep, "Compound noun: 'decision-making'"))
+    m = LINKING_ADVERB_RX.match(s)
+    idiom = m and m.group(2) == "Thus" and re.match(r"Thus\s+(far|forth|much)\b", s)
+    if m and m.start() == 0 and not idiom and m.group(2) in ("However", "Therefore", "Consequently", "Moreover", "Furthermore", "Thus", "Hence"):
+        # Sentence-initial linking adverb takes a comma (only when the comma is absent).
+        word_end = m.end(2)
+        out.append((word_end, word_end, ",", "Punctuation: comma after sentence-initial linking adverb"))
+    return out
+
+
 RULES = [("Spacing / typography", rule_artefacts), ("Filler / wordy phrase", rule_filler),
-         ("Spelling consistency", rule_spelling)]
+         ("Spelling consistency", rule_spelling), ("Academic style", rule_academic_style)]
 
 
 def _apply_one(s, start, end, rep):
@@ -1223,12 +1266,21 @@ def assemble_paragraph(txt, js):
     return "".join(res)
 
 
+def _tolerance_words(cfg):
+    """Absolute tolerance in words. An explicitly set legacy fraction (0 < x < 1) still applies as a share of
+    the limit, so existing API clients keep their meaning; otherwise the absolute +/-20 default is used."""
+    if cfg.word_tolerance is not None and 0 < cfg.word_tolerance < 1:
+        return int(round(cfg.word_limit * cfg.word_tolerance))
+    return int(cfg.word_tolerance_words)
+
+
 def plan_trim(doc, jobs, cfg, edits, new_id):
     """If the document is above the allowed word range, drop the lowest-value sentences (never ones that carry a
     citation, number, equation or currency amount; never a paragraph's first sentence; every paragraph keeps >= 2
     sentences).  Every removal is logged and needs author review."""
-    upper = int(round(cfg.word_limit * (1 + cfg.word_tolerance)))
-    lower = int(round(cfg.word_limit * (1 - cfg.word_tolerance)))
+    tol = _tolerance_words(cfg)
+    upper = cfg.word_limit + tol
+    lower = cfg.word_limit - tol
     by_par = defaultdict(list)
     for j in jobs:
         by_par[j.pi].append(j)
@@ -1300,7 +1352,7 @@ def plan_trim(doc, jobs, cfg, edits, new_id):
     return info
 
 
-def compute_compliance(doc, cfg, trim, ref_rows, ref_note):
+def compute_compliance(doc, cfg, trim, ref_rows, ref_note, restored_words=0):
     now = datetime.date.today().year
     rows, refs_sheet, spots = [], [], []
     ptxt = {p.idx: visible_text(p.el) for p in doc.paras}
@@ -1308,6 +1360,10 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note):
     ok = trim["lower"] <= words <= trim["upper"]
     rows.append(("Body word count", "%d - %d" % (trim["lower"], trim["upper"]), words, "PASS" if ok else "FAIL",
                  "Before: %d. %s" % (trim["before"], trim["note"])))
+    # Restored in-text citations are counted separately (they are inserted after the range check).
+    if restored_words:
+        rows.append(("Restored citation words (separate)", "info", restored_words, "INFO",
+                     "Added by citation recovery; not part of the body range check."))
     ref_paras = [p for p in doc.paras if p.kind == "reference" and len(p.text.split()) > 4]
     rows.append(("Bibliography entries", "info", len(ref_paras), "INFO", ""))
     cited = {}
@@ -1482,6 +1538,13 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     for p in body:
         for si, (s, e) in enumerate(split_sentences(p.text)):
             jobs.append(SentenceJob(p.idx, si, (s, e), p.text[s:e]))
+    # Short ordinary prose (under min_body_words) is locked for every rule except the opener step.
+    # Only 'short' paragraphs (never headings, captions, references, tables, complex or meta) qualify.
+    opener_only = []
+    for p in doc.paras:
+        if p.kind == "short" and not p.in_table and p.text.strip():
+            for si, (s, e) in enumerate(split_sentences(p.text)):
+                opener_only.append(SentenceJob(p.idx, si, (s, e), p.text[s:e]))
     para_by_idx = {p.idx: p for p in doc.paras}
     word_freq = Counter(w.lower() for p in doc.paras if p.kind in ("body", "heading") for w in WORD.findall(p.text))
 
@@ -1539,6 +1602,38 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                 else:
                     ed.status, ed.reason = "Rolled back", why
                 job.edits.append(ed)
+
+    # --------------------------- Phase A2: context-aware sentence openers ---------------------
+    # Deterministic: only the opening word(s) of a sentence change, and only when the paragraph context
+    # supports it. Every candidate passes the same cheap gate as other rule edits.
+    if cfg.opener_correction and cfg.intensity != "light":
+        by_para = defaultdict(list)
+        for j in jobs + opener_only:
+            by_para[j.pi].append(j)
+        for pi, pjobs in by_para.items():
+            pjobs.sort(key=lambda x: x.si)
+            prior = []
+            for j in pjobs:
+                if j.cur.strip():
+                    sug = opener_correction.suggest(j.cur, prior)
+                    sec = para_by_idx[j.pi].section
+                    if sug and sug["action"] == "replace":
+                        cand = opener_correction.apply_suggestion(sug)
+                        ok, why = cheap_gate(j.cur, cand, gl)
+                        ed = Edit(new_id(), sec, j.pi, j.si, "Sentence opener (context)", sug["reason"],
+                                  sug["old_opener"], sug["new_opener"], j.orig)
+                        if ok:
+                            j.cur = cand
+                        else:
+                            ed.status, ed.reason = "Rolled back", why
+                        j.edits.append(ed)
+                    elif sug and sug["action"] == "reject":
+                        ed = Edit(new_id(), sec, j.pi, j.si, "Sentence opener (context)", sug["reason"],
+                                  "", "", j.orig)
+                        ed.status = "Rejected"
+                        ed.reason = sug["reason"]
+                        j.edits.append(ed)
+                prior.append(j.cur)
 
     # --------------------------- Phase B: model rewrite (targeted) -----------------------------
     if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
@@ -1629,12 +1724,17 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     for j in jobs:
         if j.cur == j.orig:
             j.final = j.orig
+    for j in opener_only:
+        j.final = j.cur
+        for ed in j.edits:
+            ed.sentence_after = j.final
+            ed.review = "No"
     for j in jobs:
         for ed in j.edits:
             ed.sentence_after = j.final
             if ed.status == "Rolled back":
                 ed.review = "No"
-    for j in jobs:
+    for j in jobs + opener_only:
         edits.extend(j.edits)
 
     # --------------------------- Word-limit trimming -----------------------------------------
@@ -1709,7 +1809,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
 
     # --------------------------- Write back --------------------------------------------------
     by_par = defaultdict(list)
-    for j in jobs:
+    for j in jobs + opener_only:
         by_par[j.pi].append(j)
     changed_paras = 0
     for pi, js in by_par.items():
@@ -1841,7 +1941,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             ref_rows, ref_note = RR.check_references(ref_paras_txt, cfg.crossref_email, cfg.max_ref_age_years, log)
         except Exception as e:
             ref_note = "Reference check could not run: %s" % str(e)[:100]
-    compliance = compute_compliance(doc, cfg, trim, ref_rows, ref_note)
+    restored_words = sum(len(w.split()) for x in citation_restorations for w in x.get("restored", []))
+    compliance = compute_compliance(doc, cfg, trim, ref_rows, ref_note, restored_words)
     meta = dict(base=base, variant=variant, changed_paras=changed_paras, body_paras=len(body),
                 backends=dict(backends.status), compliance=compliance, trim=trim,
                 suffix_audit=suffix_rows, compliance_status=compliance_status,
@@ -2021,7 +2122,8 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         ws.freeze_panes = "A2"
 
     applied = [e for e in edits if e.status == "Applied"]
-    rolled = [e for e in edits if e.status != "Applied"]
+    rolled = [e for e in edits if e.status == "Rolled back"]
+    rejected_suggestions = [e for e in edits if e.status == "Rejected"]
     sims = [e.sim for e in applied if e.sim is not None]
     changed_sent = len({(e.para, e.sent) for e in applied})
     first_choice = len(edits)
@@ -2052,7 +2154,7 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         ("Run date", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")),
         ("English variant", meta["variant"] + (" (auto-detected)" if cfg.english == "auto" else "")),
         ("Editing intensity", cfg.intensity), ("", ""),
-    ] + ([("WARNING", "No grammar engine (LanguageTool / model) was active in this run, so only spacing, repeated-word, "
+    ] + ([("WARNING", "No grammar engine was active in this run, so only spacing, repeated-word, "
                       "filler and spelling-variant rules were applied. Most grammar errors were NOT fixed. "
                       "Check COMPONENT STATUS below, fix the setup and run again.")]
          if (cfg.intensity != "light" and not any(str(v).startswith("OK") for k, v in meta["backends"].items()
@@ -2062,6 +2164,7 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         ("Protected items preserved (citations/numbers/equations/terms)", stats["protected_items"]),
         ("Edits that passed every meaning check", "%d of %d proposed  (%.1f%%)" % (len(applied), first_choice, gate_rate)),
         ("Edits rolled back by safety checks", len(rolled)),
+        ("Sentence-opener suggestions rejected (kept as written)", len(rejected_suggestions)),
         ("Average meaning similarity of applied edits", stats["avg_similarity"]),
         ("Lowest meaning similarity of an applied edit", stats["min_similarity"]),
         ("Reviewer acceptance rate (fill 'Reviewer decision' on Changes sheet)",
@@ -2077,7 +2180,7 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         ("Edits needing author review", stats["edits_need_review"]),
         ("Items flagged for the author (not edited)", "%d  (%d high priority)" % (stats["flags"], stats["flags_high"])), ("", ""),
         ("COMPONENT STATUS", ""),
-    ] + [(k, v) for k, v in meta["backends"].items()] + [
+    ] + [(NEUTRAL_COMPONENT.get(k, "Other check"), _neutral_status(v)) for k, v in meta["backends"].items()] + [
         ("", ""), ("HOW TO READ THIS", ""),
         ("Changes sheet", "Every edit, before / after, with similarity and a Reviewer decision column."),
         ("By Section sheet", "Which section was improved and in what way."),
@@ -2120,7 +2223,7 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
             s["applied"] += 1
             s["changed"].add(e.para)
             s["types"][e.label if e.kind.startswith(("Spacing", "Filler", "Spelling")) else e.kind] += 1
-        else:
+        elif e.status == "Rolled back":
             s["rolled"] += 1
     for f in flags:
         if f.section in secs:
@@ -2148,7 +2251,7 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
     ws.add_data_validation(dv)
     dv.add("N2:N%d" % (len(rows) + 50))
     for row in ws.iter_rows(min_row=2):
-        row[9].fill = GOOD if row[9].value == "Applied" else BAD
+        row[9].fill = GOOD if row[9].value == "Applied" else (WARN if row[9].value == "Rejected" else BAD)
         if row[14].value == "Yes":
             row[14].fill = WARN
     ws.auto_filter.ref = ws.dimensions
@@ -2247,15 +2350,10 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
             ("Refined file", os.path.basename(out_docx)), ("Refined SHA-256", sha(out_docx)),
             ("Run timestamp", datetime.datetime.now().isoformat(timespec="seconds")),
             ("Python", platform.python_version())]
-    for lib in ("lxml", "openpyxl", "sentence-transformers", "transformers", "torch", "language-tool-python", "scikit-learn"):
-        try:
-            rows.append((lib, ver(lib)))
-        except Exception:
-            rows.append((lib, "not installed"))
-    rows += [("Configuration", json.dumps(asdict(cfg), default=str)), ("", ""),
+    rows += [("", ""),
              ("AI-use disclosure (template)",
-              "Language editing (spelling, grammar, wording clarity) was assisted by automated tools: rule-based checks, "
-              "LanguageTool and a transformer grammar model. All substantive content, citations, figures and conclusions "
+              "Language editing (spelling, grammar, wording clarity) was assisted by automated tools: rule-based checks "
+              "and an automated language-model editor. All substantive content, citations, figures and conclusions "
               "are the author's. Every change is listed in the accompanying revision report and was reviewed by the author."),
              ("Author approval", "Name: ____________    Date: ____________    Signature: ____________")]
     sheet(wb.create_sheet("Audit"), ["Item", "Value"], [list(r) for r in rows], [34, 120])

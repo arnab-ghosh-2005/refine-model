@@ -34,7 +34,7 @@ ALLOWED_OPTIONS = {
     "english", "intensity", "rewrite_tone", "use_languagetool", "use_nli",
     "sim_threshold_model", "sim_threshold_rule", "nli_threshold", "max_word_change_ratio",
     "max_length_change", "substantial_ratio", "min_body_words", "edit_tables", "glossary",
-    "long_sentence_words", "word_limit", "word_tolerance", "trim_to_limit", "word_count_offset",
+    "long_sentence_words", "word_limit", "word_tolerance", "word_tolerance_words", "trim_to_limit", "word_count_offset",
     "platform_word_count", "min_citations", "min_verified_sources", "max_ref_age_years",
     "check_references", "crossref_email",
 }

@@ -119,7 +119,7 @@ else:
 
 ## Options
 
-Sent as a JSON string in the `options` form field. Any subset of: `english` (`UK`/`US`/`auto`), `intensity` (`light`/`medium`/`strong`), `use_languagetool`, `use_model_rewrite`, `use_nli`, `word_limit`, `word_tolerance`, `trim_to_limit`, `min_citations`, `min_verified_sources`, `max_ref_age_years`, `check_references`, `crossref_email`, `glossary` (list of protected terms), and the threshold settings. Unknown keys are rejected with 400. Model names are fixed on the server.
+Sent as a JSON string in the `options` form field. Any subset of: `english` (`UK`/`US`/`auto`), `intensity` (`light`/`medium`/`strong`), `use_languagetool`, `use_model_rewrite`, `use_nli`, `word_limit`, `word_tolerance_words` (absolute ±words, default 20), `word_tolerance` (legacy fraction, only used when given as 0 < x < 1), `trim_to_limit`, `min_citations`, `min_verified_sources`, `max_ref_age_years`, `check_references`, `crossref_email`, `glossary` (list of protected terms), and the threshold settings. Unknown keys are rejected with 400. Model names are fixed on the server.
 
 The allowed option names are listed in `ALLOWED_OPTIONS` in `app/main.py`. Their default values are set in the `Config` class in `engine/refine_engine.py`.
 

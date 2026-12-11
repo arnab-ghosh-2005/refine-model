@@ -2267,6 +2267,18 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         row[3].fill = {"High": BAD, "Medium": WARN, "Low": GOOD}[row[3].value]
     ws.auto_filter.ref = ws.dimensions
 
+    # Opener Review (report only; never changes text) --------------------------------------------
+    rev_rows = []
+    for pi_, p_ in sorted(((p_.idx, p_) for p_ in doc.paras if p_.kind == "body"), key=lambda t: t[0]):
+        sents = [p_.text[s_:e_] for s_, e_ in split_sentences(p_.text)]
+        for r_ in opener_correction.review_paragraph(sents):
+            rev_rows.append([p_.section, pi_ + 1, r_["sentence_index"] + 1, r_["issue"], r_["opener"],
+                             sents[r_["sentence_index"]], r_["reason"]])
+    ws = wb.create_sheet("Opener Review")
+    sheet(ws, ["Section", "Paragraph #", "Sentence #", "Issue", "Opener", "Sentence", "Why it needs review"],
+          rev_rows, [30, 11, 11, 26, 14, 70, 70])
+    ws.auto_filter.ref = ws.dimensions
+
     # Compliance / References / Citation spots --------------------------------------------------
     comp = meta.get("compliance")
     if comp:

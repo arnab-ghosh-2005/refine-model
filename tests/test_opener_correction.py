@@ -203,5 +203,63 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("And the second finding", joined)
 
 
+
+class CompletenessAndSubordinateOpeners(unittest.TestCase):
+    """Academic openers that must be checked: fragments and concessive/subordinate openers."""
+
+    def test_such_as_fragment_without_verb_is_rejected(self):
+        s = oc.suggest("Such as the Gini index, measures matter.", [])
+        self.assertEqual(s["action"], "reject")
+        self.assertIn("fragment", s["reason"])
+
+    def test_such_as_with_main_verb_is_kept(self):
+        self.assertIsNone(oc.suggest("Such as the Gini index measures were used.", []))
+
+    def test_for_example_fragment_is_rejected(self):
+        s = oc.suggest("For example, the cost of inputs.", [])
+        self.assertEqual(s["action"], "reject")
+
+    def test_although_with_main_clause_is_kept(self):
+        self.assertIsNone(oc.suggest("Although the trend was clear, the effect was small.", []))
+
+    def test_although_without_comma_is_rejected(self):
+        s = oc.suggest("Although the trend was clear.", [])
+        self.assertEqual(s["action"], "reject")
+
+    def test_despite_with_main_clause_is_kept(self):
+        self.assertIsNone(oc.suggest("Despite the cost, the programme continued.", []))
+
+    def test_whereas_with_main_clause_is_kept(self):
+        self.assertIsNone(oc.suggest("Whereas the first group improved, the second group declined.", []))
+
+    def test_while_with_main_clause_is_kept(self):
+        self.assertIsNone(oc.suggest("While the sample was small, the results were consistent.", []))
+
+    def test_even_though_with_main_clause_is_kept(self):
+        self.assertIsNone(oc.suggest("Even though the sample was small, the results were consistent.", []))
+
+    def test_as_such_is_never_rewritten(self):
+        self.assertIsNone(oc.suggest("As such, the model is limited.", ["The data were sparse."]))
+
+    def test_therefore_repeat_is_still_handled(self):
+        out = cand("Therefore, the trend persisted.", ["Therefore, prices fell."])
+        self.assertEqual(out, "Consequently, the trend persisted.")
+
+
+class ReviewReport(unittest.TestCase):
+    """The review is report-only: it returns findings and never changes text."""
+
+    def test_repeated_however_is_reported(self):
+        r = oc.review_paragraph(["However, a is clear.", "However, b fell."])
+        self.assertTrue(any(x["issue"] == "Repeated opener" and x["sentence_index"] == 1 for x in r))
+
+    def test_fragment_is_reported_for_author(self):
+        r = oc.review_paragraph(["Inequality rose in 2021.", "Such as the Gini index, measures matter."])
+        self.assertTrue(any(x["issue"] == "Opener needs author review" for x in r))
+
+    def test_clean_paragraph_has_no_findings(self):
+        self.assertEqual(oc.review_paragraph(["Costs rose in 2021.", "The effect was small."]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

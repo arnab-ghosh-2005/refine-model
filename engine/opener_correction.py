@@ -53,7 +53,7 @@ def _decap_first(rest):
 def _lead(sentence):
     s = sentence.strip()
     low = s.lower()
-    for ph in _PHRASES:
+    for ph in _PHRASES + ("such as", "for example", "for instance"):
         if low.startswith(ph) and (len(s) == len(ph) or not s[len(ph)].isalpha()):
             rest = s[len(ph):].lstrip(" ,")
             return ph, s[:len(ph)], rest
@@ -85,6 +85,11 @@ def suggest(sentence, prior_sentences=()):
     lw, raw, rest = lead
     if not rest.strip():
         return None
+    if _starts_with(sentence.strip(), KEEP_AS_IS):
+        return None   # "As such" is valid academic linking; never rewritten
+    comp = check_completeness(sentence, prior_sentences)
+    if comp:
+        return comp
     seen = _seen_openers(prior_sentences)
     prev_context = " ".join(prior_sentences[-1:])  # immediately preceding sentence, for causal/contrast cues
 
@@ -147,9 +152,105 @@ def suggest(sentence, prior_sentences=()):
     return None
 
 
+# ---------------------------------------------------------------------------------------------
+# Sentence-completeness and subordinate-opener checks (academic writing).
+# A sentence that opens with a subordinator or an example phrase must still contain a main clause
+# after the introductory part. These checks never invent content: they either report the problem
+# (reject) or merge a fragment into the sentence before it, keeping every original word.
+# ---------------------------------------------------------------------------------------------
+SUBORDINATORS = ("although", "even though", "while", "whereas", "despite", "in spite of", "though",
+                 "because", "as", "if", "when", "unless", "whether", "since", "after", "before")
+# Example/elaboration openers. Academic text never starts a full sentence with these.
+FRAGMENT_OPENERS = ("such as", "for example", "for instance", "including", "e.g.", "i.e.", "like", "namely")
+# Bare linking phrases that are valid in academic writing when they refer back (kept, never rewritten).
+KEEP_AS_IS = ("as such",)
+
+_STRICT_VERB_RX = re.compile(
+    r"\b(?:is|are|was|were|be|been|being|has|have|had|do|does|did|can|could|will|would|shall|should|"
+    r"may|might|must|show|shows|showed|found|suggest|suggests|suggested|indicate|indicates|indicated|"
+    r"lead|leads|led|increase|increased|decrease|decreased|remain|remained|became|become)\b", re.I)
+_FINITE_VERB_RX = re.compile(
+    r"\b(?:is|are|was|were|be|been|being|has|have|had|do|does|did|can|could|will|would|shall|should|"
+    r"may|might|must|show|shows|showed|found|finds|find|suggest|suggests|suggested|report|reports|"
+    r"reported|indicate|indicates|indicated|make|makes|made|lead|leads|led|increase|increased|"
+    r"decrease|decreased|improve|improved|remain|remained|became|become|continue|continued|"
+    r"continues|changed|changes|fell|rose|grew|affected|affects|produced|produces|provided|provides)\b"
+    r"|\b\w+(?:ed|es)\b", re.I)
+
+
+def _starts_with(sentence, phrases):
+    low = sentence.strip().lower()
+    for ph in sorted(phrases, key=len, reverse=True):
+        if low.startswith(ph) and (len(low) == len(ph) or not low[len(ph)].isalpha()):
+            return ph
+    return None
+
+
+def check_completeness(sentence, prior_sentences=()):
+    """Return a suggestion for a sentence that opens with a subordinator or example phrase, or None.
+
+    Only two outcomes are produced:
+      * 'reject' with a reason when the sentence is an incomplete fragment or its subordinate
+        opener has no main clause (the text is left unchanged for an author to fix).
+      * None when the sentence is complete and its opener is valid.
+    Rewriting a subordinate clause into a new main clause is deliberately not automated.
+    """
+    s = sentence.strip()
+    if not s:
+        return None
+    frag = _starts_with(s, FRAGMENT_OPENERS)
+    if frag:
+        # "Such as X" is a fragment unless it contains a finite verb (then it is a full clause).
+        if not _STRICT_VERB_RX.search(s):
+            return {"action": "reject",
+                    "reason": "sentence starts with '%s' and has no main verb: incomplete fragment; "
+                              "attach it to the preceding sentence" % frag}
+        return None
+    sub = _starts_with(s, SUBORDINATORS)
+    if sub in ("although", "even though", "while", "whereas", "despite", "in spite of", "though"):
+        # A concessive opener needs a comma and a main clause with a finite verb after it.
+        body = s[len(sub):]
+        comma = body.find(",")
+        if comma < 0:
+            return {"action": "reject",
+                    "reason": "'%s' clause has no separating comma before the main clause; "
+                              "the sentence may be incomplete" % sub.capitalize()}
+        main = body[comma + 1:]
+        if not _FINITE_VERB_RX.search(main):
+            return {"action": "reject",
+                    "reason": "'%s' clause is not followed by a main clause with a verb; incomplete sentence"
+                              % sub.capitalize()}
+    return None
+
+
 def apply_suggestion(suggestion):
     """Return the full replacement sentence for a 'replace' suggestion, otherwise None."""
     if not suggestion or suggestion.get("action") != "replace":
         return None
     cand = suggestion.get("candidate", "").strip()
     return cand or None
+
+
+def review_paragraph(sentences):
+    """Report-only review of one body paragraph. Never changes text.
+
+    Returns a list of dicts {sentence_index, issue, opener, reason} for:
+      * repeated transitions/openers within the paragraph (e.g. two "However" openers)
+      * sentences rejected or flagged by ``suggest`` / ``check_completeness``
+    """
+    out = []
+    seen = {}
+    for i, s in enumerate(sentences):
+        lead = _lead(s)
+        if lead:
+            key = lead[0]
+            if key in TRANSITIONS or key in ("also", "and", "but", "so"):
+                if seen.get(key, 0) >= 1:
+                    out.append({"sentence_index": i, "issue": "Repeated opener", "opener": lead[1],
+                                "reason": "'%s' already opens an earlier sentence in this paragraph" % lead[1]})
+                seen[key] = seen.get(key, 0) + 1
+        sug = suggest(s, sentences[:i])
+        if sug and sug.get("action") == "reject":
+            out.append({"sentence_index": i, "issue": "Opener needs author review",
+                        "opener": lead[1] if lead else "", "reason": sug["reason"]})
+    return out

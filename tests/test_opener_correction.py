@@ -261,5 +261,38 @@ class ReviewReport(unittest.TestCase):
         self.assertEqual(oc.review_paragraph(["Costs rose in 2021.", "The effect was small."]), [])
 
 
+class ParticipialOpeners(unittest.TestCase):
+    """Mandatory example and similar participial/conversational openers (attempt ladder)."""
+
+    MANDATORY = ("Used together, the three types of analytics support ConnectTel’s strategic decisions "
+                 "more effectively than any one alone.")
+
+    def test_mandatory_example_attempt_one(self):
+        atts = oc._attempt_ladder(self.MANDATORY, [])
+        self.assertEqual(atts[0]["attempt"], 1)
+        self.assertEqual(atts[0]["candidate"],
+                         "The combined use of the three types of analytics supports ConnectTel’s strategic "
+                         "decisions more effectively than any one alone.")
+
+    def test_mandatory_example_has_second_attempt(self):
+        atts = oc._attempt_ladder(self.MANDATORY, [])
+        self.assertIn(2, [a["attempt"] for a in atts])
+
+    def test_having_said_that_becomes_however(self):
+        atts = oc._attempt_ladder("Having said that, the effect was small.", [])
+        self.assertEqual(atts[0]["candidate"], "However, the effect was small.")
+
+    def test_as_can_be_seen_is_made_direct(self):
+        atts = oc._attempt_ladder("As can be seen, the trend was clear.", [])
+        self.assertEqual(atts[0]["candidate"], "As shown, the trend was clear.")
+
+    def test_valid_academic_opening_has_no_ladder(self):
+        self.assertEqual(oc._attempt_ladder("Using this method, we measured the effect.", []), [])
+
+    def test_as_such_still_untouched(self):
+        self.assertIsNone(oc.suggest("As such, the model is limited.", []))
+        self.assertEqual(oc._attempt_ladder("As such, the model is limited.", []), [])
+
+
 if __name__ == "__main__":
     unittest.main()

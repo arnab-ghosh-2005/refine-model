@@ -254,3 +254,84 @@ def review_paragraph(sentences):
             out.append({"sentence_index": i, "issue": "Opener needs author review",
                         "opener": lead[1] if lead else "", "reason": sug["reason"]})
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Participial and conversational openers, with a validated retry ladder.
+# Every candidate is produced here and then checked by the caller's meaning gate. A candidate is
+# accepted only if the caller accepts it; this module never bypasses validation.
+# ---------------------------------------------------------------------------------------------
+
+# Participle-led opener "<Participle> <adverb/prep?> , <main clause>": Used together, Taken together, Based on, ...
+_PARTICIPLE_OPENER = re.compile(
+    r"^(?P<opener>(?P<verb>used|taken|based|given|having|looking|putting|being|combined|considered|"
+    r"viewed|seen|judged|applied|assessed|compared|measured|analysed|analyzed|treated|grouped|"
+    r"summarised|summarized)(?P<tail>(?:\s+[a-z]+){0,2}))\s*,\s*(?P<rest>[\s\S]+)$", re.I)
+
+# Conversational or vague openers mapped to a direct academic form (opener only; rest is kept).
+CONVERSATIONAL_OPENERS = {
+    "having said that": "However",
+    "that said": "However",
+    "as can be seen": "As shown",
+    "when it comes to": "For",
+    "it is worth mentioning that": "Notably",
+    "it is important to note that": "Notably",
+    "it should be noted that": "Notably",
+}
+
+
+# Base-form verbs that can head the plural subject of "Used together, the X <verb> ..." (plural agreement in
+# the source). Each maps to its singular third-person form, which the new subject "The combined use" needs.
+_PLURAL_TO_SINGULAR_VERBS = {
+    "support": "supports", "enable": "enables", "allow": "allows", "provide": "provides",
+    "guide": "guides", "inform": "informs", "shape": "shapes", "drive": "drives", "help": "helps",
+    "improve": "improves", "reduce": "reduces", "address": "addresses", "offer": "offers",
+    "require": "requires", "show": "shows", "give": "gives", "make": "makes", "influence": "influences",
+}
+_VERB_ALT = "|".join(sorted(_PLURAL_TO_SINGULAR_VERBS, key=len, reverse=True))
+
+
+def _combined_use(sentence):
+    """'Used together, the three types of analytics support X' -> 'The combined use of the three types of
+    analytics supports X'. Returns (candidate, reason) or (None, reason). The verb must come from the closed
+    list above, so the noun phrase cannot run on into the rest of the sentence."""
+    m = re.match(r"^used together\s*,\s*(?P<det>the|these|this|those)\s+(?P<noun>[^,]+?)\s+"
+                 r"(?P<verb>%s)\s+(?P<rest>[\s\S]+)$" % _VERB_ALT, sentence.strip(), re.I)
+    if not m:
+        return None, "no pattern"
+    noun = m.group("noun").strip()
+    verb = _PLURAL_TO_SINGULAR_VERBS[m.group("verb").lower()]
+    rest = m.group("rest")
+    return "The combined use of the %s %s %s" % (noun, verb, rest), "participial 'Used together' opener"
+
+
+def _attempt_ladder(sentence, prior_sentences):
+    """Ordered candidate constructions for a participial/conversational opener. Each is a dict with
+    'attempt' (1, 2, 3), 'candidate' and 'reason'. The caller validates each in turn."""
+    s = sentence.strip()
+    out = []
+    low = s.lower()
+    # Attempt 1: context-aware minimal rewrite of the opener.
+    cand, why = (None, "") if any(low.startswith(k) for k in CONVERSATIONAL_OPENERS) else _combined_use(s)
+    if cand:
+        out.append({"attempt": 1, "candidate": cand, "reason": why})
+    # Attempt 2: smaller targeted edit that removes the participial opener. Skipped when the opener is a
+    # known conversational phrase ("Having said that"), which has its own mapping below.
+    conv = any(low.startswith(k) for k in CONVERSATIONAL_OPENERS)
+    m = None if conv else _PARTICIPLE_OPENER.match(s)
+    if m:
+        verb = m.group("verb").lower()
+        tail = (m.group("tail") or "").strip()
+        rest = m.group("rest")
+        lead = (verb + (" " + tail if tail else "")).strip()
+        out.append({"attempt": 2,
+                    "candidate": _cap(rest),
+                    "reason": "removed participial opener '%s' (main clause stands alone)" % lead})
+    for opener, repl in CONVERSATIONAL_OPENERS.items():
+        if low.startswith(opener):
+            rest = s[len(opener):].lstrip(" ,")
+            out.append({"attempt": 1, "candidate": "%s, %s" % (repl, _decap_first(rest)) if rest else None,
+                        "reason": "conversational opener '%s' replaced" % opener})
+            out = [o for o in out if o.get("candidate")]
+            break
+    return out

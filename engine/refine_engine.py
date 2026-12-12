@@ -33,8 +33,10 @@ from lxml import etree
 
 try:  # package import (uvicorn: engine.refine_engine) or flat import (tests with engine/ on sys.path)
     from . import opener_correction
+    from . import short_sentence
 except ImportError:
     import opener_correction  # deterministic, no model
+    import short_sentence  # deterministic, no model
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -264,7 +266,14 @@ def split_sentences(text):
     masked = re.sub(r"\b([A-Z])\.(?=\s[A-Z]\.)", "\\1\u2024", masked)
     spans, start = [], 0
     rx = re.compile(r"(?<=[.!?])(?:[\"'”’)\]]*)(\s+)(?=[\"'“‘(\[]?[A-Z0-9$£€])")
-    for m in rx.finditer(masked):
+    # Abrupt continuation: a lowercase conjunction after a full stop ("...archive. and validated ...") is
+    # split off so Phase A3 can judge it. Limited to conjunctions to keep the change narrow.
+    rx_cont = re.compile(r"(?<=[.])(\s+)(?=(?:and|but|or|so|which|while)\s)")
+    cuts = {}
+    for m in list(rx.finditer(masked)) + list(rx_cont.finditer(masked)):
+        cuts.setdefault(m.start(1), m)
+    for pos in sorted(cuts):
+        m = cuts[pos]
         spans.append((start, m.start(1)))
         start = m.end(1)
     spans.append((start, len(text)))
@@ -1623,7 +1632,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             pjobs.sort(key=lambda x: x.si)
             prior = []
             for j in pjobs:
-                if j.cur.strip():
+                if j.cur.strip() and not short_sentence.is_continuation(j.cur):
                     sug = opener_correction.suggest(j.cur, prior)
                     sec = para_by_idx[j.pi].section
                     if sug and sug["action"] == "replace":
@@ -1642,7 +1651,65 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                         ed.status = "Rejected"
                         ed.reason = sug["reason"]
                         j.edits.append(ed)
+                    elif sug is None:
+                        # Participial / conversational openers: a validated attempt ladder. Each attempt is
+                        # checked by the same meaning gate; the first accepted one is used. Every attempt is
+                        # recorded, and if all fail the original is kept and the issue is reported unresolved.
+                        ladder = opener_correction._attempt_ladder(j.cur, prior)
+                        if ladder:
+                            winner = None
+                            for att in ladder:
+                                ok, why = cheap_gate(j.cur, att["candidate"], gl)
+                                ed = Edit(new_id(), sec, j.pi, j.si, "Sentence opener (retry %d)" % att["attempt"],
+                                          att["reason"], j.cur, att["candidate"], j.orig)
+                                if ok:
+                                    ed.status, ed.reason = "Applied", att["reason"]
+                                    j.edits.append(ed)
+                                    winner = att["candidate"]
+                                    break
+                                ed.status, ed.reason = "Rolled back", "attempt %d: %s" % (att["attempt"], why)
+                                j.edits.append(ed)
+                            if winner:
+                                j.cur = winner
+                            else:
+                                unres = Edit(new_id(), sec, j.pi, j.si, "Sentence opener (unresolved)",
+                                             "all opener attempts rejected; original kept", "", "", j.orig)
+                                unres.status = "Rejected"
+                                unres.reason = "all %d attempt(s) failed validation" % len(ladder)
+                                j.edits.append(unres)
                 prior.append(j.cur)
+
+    # --------------------------- Phase A3: short / abrupt sentences (context-aware) -----------
+    # Only lowercase continuation fragments are merged into the preceding sentence in the same paragraph.
+    # Vague stock sentences are reported, not rewritten. Every merge passes cheap_gate.
+    if cfg.opener_correction and cfg.intensity != "light":
+        by_para3 = defaultdict(list)
+        for j in jobs + opener_only:
+            by_para3[j.pi].append(j)
+        for pi, pjobs in by_para3.items():
+            pjobs.sort(key=lambda x: x.si)
+            sec = para_by_idx[pi].section
+            for k in range(1, len(pjobs)):
+                prev_j, cur_j = pjobs[k - 1], pjobs[k]
+                if cur_j.deleted or prev_j.deleted:
+                    continue
+                frag = cur_j.cur
+                if not frag.strip() or not short_sentence.is_short(frag):
+                    continue
+                merged, why = short_sentence.merge_fragment(prev_j.cur, frag)
+                if merged is None:
+                    continue
+                ok, gwhy = cheap_gate(prev_j.cur + " " + frag, merged, gl)
+                ed = Edit(new_id(), sec, pi, cur_j.si, "Short sentence (merged)", why,
+                          prev_j.cur[-40:] + " | " + frag, merged, cur_j.orig)
+                if ok:
+                    ed.status, ed.reason = "Applied", why
+                    prev_j.cur = merged
+                    cur_j.deleted = True
+                    cur_j.cur = ""
+                else:
+                    ed.status, ed.reason = "Rolled back", gwhy
+                cur_j.edits.append(ed)
 
     # --------------------------- Phase B: model rewrite (targeted) -----------------------------
     if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
@@ -1999,7 +2066,17 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                        citation_suffix_audit=suffix_rows, cit_unresolved=ctx.get("cit_unresolved", []),
                        citation_restorations=citation_restorations,
                        citation_recovery=recovery,
-                       edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags]), f, indent=1, default=str)
+                       edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags],
+                       context_corrections=dict(
+                           merged=sum(1 for e in edits if e.kind.startswith("Short sentence") and e.status == "Applied"),
+                           opener_retries=sum(1 for e in edits if e.kind.startswith("Sentence opener (retry")
+                                              and e.status == "Applied"),
+                           opener_attempts_rolled_back=sum(1 for e in edits if e.kind.startswith("Sentence opener (retry")
+                                                           and e.status == "Rolled back"),
+                           unresolved=[asdict(e) for e in edits if e.status == "Rejected" and
+                                       (e.kind.startswith("Sentence opener (unresolved)") or
+                                        e.kind.startswith("Short sentence"))])),
+                       f, indent=1, default=str)
     return dict(docx=out_docx, report=xlsx, audit=audit, stats=stats, integrity=integrity, edits=edits,
                 flags=flags, suffix_audit=suffix_rows, suffix_counts=suffix_counts,
                 citation_restorations=citation_restorations, compliance_status=compliance_status,
@@ -2314,10 +2391,16 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
     for e in edits:
         if e.status != "Applied":
             continue
-        if e.kind.startswith("Academic tone") or e.kind == "Humanization" or e.kind.startswith("Sentence opener"):
-            how = ("Humanized" if e.kind == "Humanization" else
-                   "Retry (beam search)" if e.label == "Model rewrite (retry)" else
-                   "Model rewrite" if e.kind.startswith("Academic tone") else "Rule (opener)")
+        if (e.kind.startswith("Academic tone") or e.kind == "Humanization" or e.kind.startswith("Sentence opener")
+                or e.kind.startswith("Short sentence")):
+            if e.kind.startswith("Short sentence"):
+                how = "Merged (short sentence)"
+            elif e.kind.startswith("Sentence opener (retry"):
+                how = "Retry (opener %s)" % e.kind.split("retry ")[1].rstrip(")")
+            else:
+                how = ("Humanized" if e.kind == "Humanization" else
+                       "Retry (beam search)" if e.label == "Model rewrite (retry)" else
+                       "Model rewrite" if e.kind.startswith("Academic tone") else "Rule (opener)")
             rw_rows.append([e.section, e.para, how, e.before, e.after,
                             e.sentence_before, e.sentence_after, e.sim, e.nli, e.review])
     ws = wb.create_sheet("Rewrite Summary")
@@ -2333,6 +2416,12 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         for r_ in opener_correction.review_paragraph(sents):
             rev_rows.append([p_.section, pi_ + 1, r_["sentence_index"] + 1, r_["issue"], r_["opener"],
                              sents[r_["sentence_index"]], r_["reason"]])
+    # Unresolved opener attempts and short-sentence issues found during the run (never changes text).
+    for e in edits:
+        if e.status == "Rejected" and (e.kind.startswith("Sentence opener (unresolved)") or
+                                       e.kind.startswith("Short sentence")):
+            rev_rows.append([e.section, e.para + 1, e.sent + 1, "Unresolved: " + e.kind, e.before,
+                             e.sentence_before, e.reason])
     ws = wb.create_sheet("Opener Review")
     sheet(ws, ["Section", "Paragraph #", "Sentence #", "Issue", "Opener", "Sentence", "Why it needs review"],
           rev_rows, [30, 11, 11, 26, 14, 70, 70])

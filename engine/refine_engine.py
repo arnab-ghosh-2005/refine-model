@@ -772,7 +772,7 @@ class Backends:
         return out
 
     # --- rewriting --------------------------------------------------------------------------
-    def rewrite(self, sentences, prompt, sections=None):
+    def rewrite(self, sentences, prompt, sections=None, beams=1):
         if self.rw is None or not sentences:
             return [None] * len(sentences)
         import torch
@@ -782,8 +782,9 @@ class Backends:
             batch = [prompt + s for s in sentences[i:i + bs]]
             enc = self.tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=256).to(self.device)
             with torch.no_grad():
+                # beams=1 (greedy) is the fast first attempt; a retry uses beam search for a second candidate.
                 gen = self.rw.generate(**enc, max_new_tokens=int(enc["input_ids"].shape[1] * 1.4) + 8,
-                                       num_beams=1)  # greedy: faster on CPU; was num_beams=4
+                                       num_beams=beams)
             out.extend(self.tok.batch_decode(gen, skip_special_tokens=True))
         return [o.strip() for o in out]
 
@@ -1225,7 +1226,8 @@ class Flag:
 # Main engine
 # ----------------------------------------------------------------------------------------------
 class SentenceJob:
-    __slots__ = ("pi", "si", "span", "orig", "cur", "edits", "lt_open", "cand_model", "final", "model_edit", "deleted")
+    __slots__ = ("pi", "si", "span", "orig", "cur", "edits", "lt_open", "cand_model", "final", "model_edit", "deleted",
+                 "retried")
 
     def __init__(self, pi, si, span, orig):
         self.pi, self.si, self.span, self.orig = pi, si, span, orig
@@ -1235,6 +1237,7 @@ class SentenceJob:
         self.cand_model = None
         self.final = orig
         self.model_edit = None
+        self.retried = False
         self.deleted = False
 
 
@@ -1476,6 +1479,12 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                 edits.append(Edit(new_id(), p.section, p.idx, 0, "Citation correction", ch["category"],
                                   ch["original"], ch["revised"], p.text, new_txt, reason=ch["reason"]))
             p.text = new_txt
+    # The citation-loss check must compare against the form the document will be saved in. Phase 0 has
+    # just applied the house citation style (e.g. "Khot, Tackley and Choy" -> "Khot et al."), so the
+    # expected set is re-captured here. Otherwise the restorer re-adds the pre-correction citation.
+    for p in body:
+        if p.idx in source_citations:
+            source_citations[p.idx] = citation_inventory(p.text)
     # 0b. year-suffix normalisation, planned over the whole document so every use of an author-year is seen
     ref_items = [(p.idx, p.text) for p in doc.paras if p.kind == "reference"]
     # Planned over every in-text paragraph (short ones included) so no suffix escapes the audit; only
@@ -1689,6 +1698,39 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             j.edits.append(ed)
             if ed.status == "Applied":
                 pending.append((j, "model"))
+    # Retry once (beam search) for model rewrites that failed a first-pass gate. The retry candidate is
+    # re-checked by the same gates below. The first-attempt record stays in the report.
+    if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
+        failed = [j for j in jobs if j.model_edit is not None and j.model_edit.status == "Rolled back"
+                  and j.cand_model is not None]
+        if failed:
+            try:
+                outs_r = backends.rewrite([j.cur for j in failed],
+                                          "Make this sentence clearer and more concise without changing its meaning: ",
+                                          sections=[para_by_idx[j.pi].section for j in failed], beams=4)
+            except TypeError:   # backend without beam support (e.g. test stubs): no retry
+                outs_r = [None] * len(failed)
+            for j, o in zip(failed, outs_r):
+                if not o or not o.strip() or o.strip() == j.cur.strip():
+                    continue
+                first = j.model_edit
+                ok2, why2 = cheap_gate(j.cur, o.strip(), gl)
+                lr2 = len(o.split()) / max(1, len(j.cur.split()))
+                wr2 = word_change_ratio(j.cur, o.strip())
+                if not ok2 or abs(lr2 - 1) > cfg.max_length_change or wr2 > cfg.max_word_change_ratio:
+                    why2 = why2 if not ok2 else ("length %.2f" % lr2 if abs(lr2 - 1) > cfg.max_length_change
+                                                 else "words changed %.2f" % wr2)
+                    log("  retry rejected (%s): %s" % (why2, o.strip()[:120]))
+                    continue   # retry also failed: the first rollback record is kept as it is
+                ed2 = Edit(new_id(), first.section, j.pi, j.si, "Academic tone / clarity (model)",
+                           "Model rewrite (retry)", j.cur, o.strip(), j.orig)
+                first.reason = "first attempt rolled back; retried with beam search"
+                j.edits.append(ed2)
+                j.model_edit = ed2
+                j.cand_model = o.strip()
+                j.retried = True
+                pending.append((j, "model"))
+
     sims = backends.similarity([j.cur for j, _ in pending], [j.cand_model for j, _ in pending])
     ents = backends.entailment([j.cur for j, _ in pending], [j.cand_model for j, _ in pending])
     for (j, _), sv, ev in zip(pending, sims, ents):
@@ -2265,6 +2307,23 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
           [30, 9, 30, 9, 70, 70])
     for row in ws.iter_rows(min_row=2):
         row[3].fill = {"High": BAD, "Medium": WARN, "Low": GOOD}[row[3].value]
+    ws.auto_filter.ref = ws.dimensions
+
+    # Rewrite Summary: every sentence that changed, with how it was produced -------------------------
+    rw_rows = []
+    for e in edits:
+        if e.status != "Applied":
+            continue
+        if e.kind.startswith("Academic tone") or e.kind == "Humanization" or e.kind.startswith("Sentence opener"):
+            how = ("Humanized" if e.kind == "Humanization" else
+                   "Retry (beam search)" if e.label == "Model rewrite (retry)" else
+                   "Model rewrite" if e.kind.startswith("Academic tone") else "Rule (opener)")
+            rw_rows.append([e.section, e.para, how, e.before, e.after,
+                            e.sentence_before, e.sentence_after, e.sim, e.nli, e.review])
+    ws = wb.create_sheet("Rewrite Summary")
+    sheet(ws, ["Section", "Paragraph #", "How it was produced", "Before (fragment)", "After (fragment)",
+               "Sentence before", "Sentence after", "Meaning similarity", "Entailment", "Author review required"],
+          rw_rows, [28, 11, 22, 30, 30, 60, 60, 12, 11, 12])
     ws.auto_filter.ref = ws.dimensions
 
     # Opener Review (report only; never changes text) --------------------------------------------

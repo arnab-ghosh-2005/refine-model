@@ -83,7 +83,12 @@ def merge_fragment(prev, frag):
 def is_continuation(fragment):
     """A sentence that begins with a lowercase conjunction: an abrupt continuation, merged in Phase A3."""
     f = fragment.strip()
-    return bool(f) and f.split()[0].lower() in _CONTINUATION_WORDS and f[0].islower()
+    if not (bool(f) and f.split()[0].lower() in _CONTINUATION_WORDS and f[0].islower()):
+        return False
+    # A bibliography author list ("and Madichie, N.O.") is not an abrupt sentence: it has initials.
+    if re.search(r"\b[A-Z]\.", f):
+        return False
+    return True
 
 
 def is_short(sentence, min_words=10):
@@ -103,3 +108,16 @@ def review(sentences):
             out.append({"sentence_index": i, "issue": "Short sentence", "sentence": s.strip(),
                         "reason": "fewer than 10 words; check it states a complete point"})
     return out
+
+
+_FRAGMENT_ADJ = re.compile(r"^(?P<frag>(?:significant|important|useful|relevant|sufficient|critical|valuable|"
+                           r"effective|enough|necessary)\b[\s\S]*?)[.!?]?$", re.I)
+
+
+def complete_fragment(fragment, prev):
+    """Predicate fragment ("Significant enough to act upon.") that lacks its subject and verb. Its intended
+    meaning depends on what the author judged significant, which the sentence does not state. It is therefore
+    reported for the author and never merged or completed automatically. Returns (candidate, reason)."""
+    if not _FRAGMENT_ADJ.match(fragment.strip()):
+        return None, "not a predicate fragment"
+    return None, "predicate fragment lacks a subject and verb; reported for the author, not completed"

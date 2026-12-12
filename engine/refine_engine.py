@@ -34,9 +34,11 @@ from lxml import etree
 try:  # package import (uvicorn: engine.refine_engine) or flat import (tests with engine/ on sys.path)
     from . import opener_correction
     from . import short_sentence
+    from . import citation_placement
 except ImportError:
     import opener_correction  # deterministic, no model
     import short_sentence  # deterministic, no model
+    import citation_placement  # deterministic, no model
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -158,6 +160,33 @@ def protected_spans(text, glossary=()):
     return merged
 
 
+def restore_case_of_words(orig, cand):
+    """Restore the original spelling of a technical term the rewrite changed only in case ("bp" -> "BP").
+    Only an ALLCAPS acronym (2+ letters) in the candidate is restored, and only when the original has the same
+    word in another case at a non-sentence-initial position. Sentence-start capitalisation and ordinary words
+    are never reverted, and each occurrence is judged on its own position."""
+    def sentence_initial(text, pos):
+        k = pos - 1
+        while k >= 0 and text[k] in ' \t"\'(':
+            k -= 1
+        return k < 0 or text[k] in '.!?:'
+    orig_terms = {}
+    for m in re.finditer(r"[A-Za-z][A-Za-z0-9]*", orig):
+        if not sentence_initial(orig, m.start()):
+            orig_terms.setdefault(m.group(0).lower(), m.group(0))
+    def fix(m):
+        w = m.group(0)
+        if len(w) < 2 or w != w.upper() or not w.isalpha():
+            return w
+        if sentence_initial(cand, m.start()):
+            return w
+        o = orig_terms.get(w.lower())
+        if o is not None and o != w and o.lower() == w.lower():
+            return o
+        return w
+    return re.sub(r"[A-Za-z][A-Za-z0-9]*", fix, cand)
+
+
 def protected_items(text, glossary=()):
     items = []
     for s, e in protected_spans(text, glossary):
@@ -194,6 +223,28 @@ def _numbers(text):
     return set(re.findall(r"\d+(?:[.,]\d+)?", text))
 
 
+def _noninitial_caps(text):
+    """Capitalised words that do not start a sentence (the mid-sentence capitals of the text)."""
+    out = []
+    for m in re.finditer(r"[A-Za-z][A-Za-z]*", text):
+        w = m.group(0)
+        if not w[0].isupper() or w.isupper():
+            continue
+        k = m.start() - 1
+        while k >= 0 and text[k] in ' \t"\'(':
+            k -= 1
+        if k < 0 or text[k] in '.!?:':
+            continue
+        out.append(w)
+    return out
+
+
+def _inserted_mid_caps(orig, cand):
+    """True when the candidate has a mid-sentence capital that the original does not have (counted as a
+    multiset, so a sentence-initial "Consequently" in the original does not excuse a mid-sentence one)."""
+    return Counter(_noninitial_caps(cand)) - Counter(_noninitial_caps(orig)) != Counter()
+
+
 def cheap_gate(orig, cand, glossary=()):
     """Deterministic guards that need no model.  Returns (ok, reason)."""
     if not cand.strip():
@@ -206,6 +257,8 @@ def cheap_gate(orig, cand, glossary=()):
         return False, "protected item (citation/number/term) changed"
     if mid_sentence_caps(orig) != mid_sentence_caps(cand):
         return False, "proper noun / capitalised term changed"
+    if _inserted_mid_caps(orig, cand):
+        return False, "capital letter inserted mid-sentence"
     if _numbers(orig) - _numbers(cand):
         return False, "number or quantity removed"
     n1, s1 = meaning_signature(orig)
@@ -263,6 +316,9 @@ def split_sentences(text):
                     chars[i] = "\u2024"
     masked = "".join(chars)
     masked = re.sub(r"(?<=\d)\.(?=\d)", "\u2024", masked)
+    # A full stop after a digit followed by a space and digits ("2. 5 percent") is a broken decimal, not a
+    # sentence boundary: keep it together so the number is not split across two sentences.
+    masked = re.sub(r"(?<=\d)\.(?=\s\d)", "\u2024", masked)
     masked = re.sub(r"\b([A-Z])\.(?=\s[A-Z]\.)", "\\1\u2024", masked)
     spans, start = [], 0
     rx = re.compile(r"(?<=[.!?])(?:[\"'”’)\]]*)(\s+)(?=[\"'“‘(\[]?[A-Z0-9$£€])")
@@ -1236,7 +1292,7 @@ class Flag:
 # ----------------------------------------------------------------------------------------------
 class SentenceJob:
     __slots__ = ("pi", "si", "span", "orig", "cur", "edits", "lt_open", "cand_model", "final", "model_edit", "deleted",
-                 "retried")
+                 "retried", "model_edit_done")
 
     def __init__(self, pi, si, span, orig):
         self.pi, self.si, self.span, self.orig = pi, si, span, orig
@@ -1247,6 +1303,7 @@ class SentenceJob:
         self.final = orig
         self.model_edit = None
         self.retried = False
+        self.model_edit_done = False
         self.deleted = False
 
 
@@ -1604,22 +1661,39 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                     continue
                 if overlaps(a, b, spans):
                     continue
-                rep = m["repl"][0]
                 is_typo = "TYPOS" in cat or "MORFOLOGIK" in rid.upper() or "SPELL" in rid.upper()
-                if is_typo:
-                    if (re.search(r"\s", rep) or word[:1].isupper() or any(c.isdigit() for c in word) or word_freq[word.lower()] >= 2
-                            or difflib.SequenceMatcher(None, word.lower(), rep.lower()).ratio() < 0.75):
-                        job.lt_open.append((word, "possible spelling: %s -> %s" % (word, rep)))
-                        continue
-                cand = job.cur[:a] + rep + job.cur[b:]
-                ok, why = cheap_gate(job.cur, cand, gl)
-                ed = Edit(new_id(), sec, job.pi, job.si, "Grammar / spelling (LanguageTool)",
-                          (m["msg"] or rid)[:60], word, rep, job.orig)
-                if ok:
-                    job.cur = cand
-                else:
+                # Targeted retry: LanguageTool's own alternative replacements, tried in order (max three). Each
+                # alternative passes the same typo guard and cheap gate. A rule-path rollback records the first
+                # failure; a later alternative that passes is applied and labelled as a retry.
+                tried = []
+                first_ed = None
+                guard_blocked = []
+                for k, rep in enumerate(m["repl"][:3]):
+                    if is_typo:
+                        if (re.search(r"\s", rep) or word[:1].isupper() or any(c.isdigit() for c in word)
+                                or word_freq[word.lower()] >= 2
+                                or difflib.SequenceMatcher(None, word.lower(), rep.lower()).ratio() < 0.75):
+                            # Typo guard refuses this alternative; a later alternative may still pass it.
+                            guard_blocked.append(rep)
+                            continue
+                    cand = job.cur[:a] + rep + job.cur[b:]
+                    ok, why = cheap_gate(job.cur, cand, gl)
+                    label = (m["msg"] or rid)[:60] + ("" if k == 0 else " (retry %d)" % (k + 1))
+                    ed = Edit(new_id(), sec, job.pi, job.si, "Grammar / spelling (LanguageTool)",
+                              label, word, rep, job.orig)
+                    tried.append(rep)
+                    if ok:
+                        job.cur = cand
+                        if first_ed is not None:
+                            first_ed.reason = "first alternative rolled back; retry %d applied" % (k + 1)
+                        job.edits.append(ed)
+                        break
                     ed.status, ed.reason = "Rolled back", why
-                job.edits.append(ed)
+                    job.edits.append(ed)
+                    if first_ed is None:
+                        first_ed = ed
+                if not tried and guard_blocked:
+                    job.lt_open.append((word, "possible spelling: %s -> %s" % (word, guard_blocked[0])))
 
     # --------------------------- Phase A2: context-aware sentence openers ---------------------
     # Deterministic: only the opening word(s) of a sentence change, and only when the paragraph context
@@ -1750,6 +1824,9 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     pending = []        # (job, candidate, kind)
     for j in jobs:
         if j.cand_model is not None:
+            # The model sometimes changes only the case of a term ("bp" -> "BP"). Restore the original spelling
+            # before any check, so the real content is compared; the validation itself is unchanged.
+            j.cand_model = restore_case_of_words(j.cur, j.cand_model)
             ok, why = cheap_gate(j.cur, j.cand_model, gl)
             lr = len(j.cand_model.split()) / max(1, len(j.cur.split()))
             wr = word_change_ratio(j.cur, j.cand_model)
@@ -1765,38 +1842,50 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             j.edits.append(ed)
             if ed.status == "Applied":
                 pending.append((j, "model"))
-    # Retry once (beam search) for model rewrites that failed a first-pass gate. The retry candidate is
-    # re-checked by the same gates below. The first-attempt record stays in the report.
+    # Bounded retries (max three attempts in total, the first being the rollback already recorded). Each retry
+    # is a smaller, targeted rewrite guided by the failure that rolled back the previous attempt, and it passes
+    # the same gates as the first attempt. Attempt 2 uses beam search; attempt 3 asks for a minimal edit that
+    # keeps every number, name and qualifier. Thresholds are not changed. The first rollback stays in the report.
+    RETRY_PROMPTS = {
+        2: "Make this sentence clearer and more concise without changing its meaning: ",
+        3: "Make the smallest possible wording change to this sentence. Keep every number, name, citation, "
+           "qualifier and negation exactly as written: ",
+    }
     if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
-        failed = [j for j in jobs if j.model_edit is not None and j.model_edit.status == "Rolled back"
-                  and j.cand_model is not None]
-        if failed:
+        for attempt in (2, 3):
+            failed = [j for j in jobs if j.model_edit is not None and j.model_edit.status == "Rolled back"
+                      and j.cand_model is not None and not j.model_edit_done]
+            if not failed:
+                break
             try:
-                outs_r = backends.rewrite([j.cur for j in failed],
-                                          "Make this sentence clearer and more concise without changing its meaning: ",
-                                          sections=[para_by_idx[j.pi].section for j in failed], beams=4)
+                outs_r = backends.rewrite([j.cur for j in failed], RETRY_PROMPTS[attempt],
+                                          sections=[para_by_idx[j.pi].section for j in failed],
+                                          beams=4 if attempt == 2 else 1)
             except TypeError:   # backend without beam support (e.g. test stubs): no retry
                 outs_r = [None] * len(failed)
             for j, o in zip(failed, outs_r):
                 if not o or not o.strip() or o.strip() == j.cur.strip():
                     continue
                 first = j.model_edit
-                ok2, why2 = cheap_gate(j.cur, o.strip(), gl)
+                o = restore_case_of_words(j.cur, o.strip())
+                ok2, why2 = cheap_gate(j.cur, o, gl)
                 lr2 = len(o.split()) / max(1, len(j.cur.split()))
                 wr2 = word_change_ratio(j.cur, o.strip())
                 if not ok2 or abs(lr2 - 1) > cfg.max_length_change or wr2 > cfg.max_word_change_ratio:
                     why2 = why2 if not ok2 else ("length %.2f" % lr2 if abs(lr2 - 1) > cfg.max_length_change
                                                  else "words changed %.2f" % wr2)
-                    log("  retry rejected (%s): %s" % (why2, o.strip()[:120]))
-                    continue   # retry also failed: the first rollback record is kept as it is
+                    log("  retry %d rejected (%s): %s" % (attempt, why2, o.strip()[:120]))
+                    continue   # this attempt failed; the next attempt (if any) runs on the same sentence
                 ed2 = Edit(new_id(), first.section, j.pi, j.si, "Academic tone / clarity (model)",
-                           "Model rewrite (retry)", j.cur, o.strip(), j.orig)
-                first.reason = "first attempt rolled back; retried with beam search"
+                           "Model rewrite (retry %d)" % attempt, j.cur, o.strip(), j.orig)
+                first.reason = "first attempt rolled back; retry %d succeeded" % attempt
                 j.edits.append(ed2)
                 j.model_edit = ed2
                 j.cand_model = o.strip()
                 j.retried = True
+                j.model_edit_done = True
                 pending.append((j, "model"))
+    # Sentences whose retries all failed keep the first rollback record, unchanged.
 
     sims = backends.similarity([j.cur for j, _ in pending], [j.cand_model for j, _ in pending])
     ents = backends.entailment([j.cur for j, _ in pending], [j.cand_model for j, _ in pending])
@@ -1844,6 +1933,10 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             if ed.status == "Rolled back":
                 ed.review = "No"
     for j in jobs + opener_only:
+        for ed in j.edits:
+            # An "Applied" edit whose sentence text did not change is an unchanged candidate: not counted.
+            if ed.status == "Applied" and ed.sentence_before.strip() == (ed.sentence_after or "").strip():
+                ed.status, ed.reason = "Unchanged", "candidate identical to the original; not counted"
         edits.extend(j.edits)
 
     # --------------------------- Word-limit trimming -----------------------------------------
@@ -2037,7 +2130,10 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     flags = build_flags(doc, jobs, cfg, backends, variant)
 
     # --------------------------- Integrity + report -------------------------------------------
-    integrity = verify_integrity(in_path, out_docx, doc, cfg, trim["removed"], ctx.get("cit_corrected_paras"))
+    integrity = verify_integrity(in_path, out_docx, doc, cfg, trim["removed"], ctx.get("cit_corrected_paras"), trim)
+    # Task 7 read-back: every applied sentence must be present in the saved DOCX, so the report matches the file.
+    readback = final_readback_check(out_docx, jobs + opener_only)
+    integrity.append(readback)
     ref_rows, ref_note = None, ""
     ref_paras_txt = [p.text for p in doc.paras if p.kind == "reference" and len(p.text.split()) > 4]
     if cfg.check_references and ref_paras_txt:
@@ -2059,6 +2155,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     xlsx = os.path.join(out_dir, base + "_refinement_report.xlsx")
     stats = write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta)
     audit = os.path.join(out_dir, base + "_audit_log.json")
+    outcome_rows = correction_outcomes(edits)
     with open(audit, "w", encoding="utf-8") as f:
         json.dump(dict(stats=stats, config=asdict(cfg), backends=backends.status, integrity=integrity,
                        citation_policy=cfg.citation_policy, citation_suffix_counts=suffix_counts,
@@ -2067,6 +2164,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                        citation_restorations=citation_restorations,
                        citation_recovery=recovery,
                        edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags],
+                       outcomes=outcome_rows, outcome_summary=outcome_summary(outcome_rows),
                        context_corrections=dict(
                            merged=sum(1 for e in edits if e.kind.startswith("Short sentence") and e.status == "Applied"),
                            opener_retries=sum(1 for e in edits if e.kind.startswith("Sentence opener (retry")
@@ -2092,6 +2190,19 @@ def build_flags(doc, jobs, cfg, backends, variant):
     def add(pidx, kind, sev, excerpt, sugg):
         flags.append(Flag(sec_of.get(pidx, ""), pidx, kind, sev, excerpt[:230], sugg))
 
+    # structural
+    # Citation placement (Task 5): a parenthetical citation that is not sentence-final is reported for the author.
+    # It is never moved automatically (the citation token must stay byte-identical; see cheap_gate).
+    for p in P:
+        if p.kind != "body":
+            continue
+        for sent_s, sent_e in split_sentences(p.text):
+            sent = p.text[sent_s:sent_e]
+            status, detail = citation_placement.classify_placement(sent)
+            if status in ("clause-level", "ambiguous"):
+                add(p.idx, "Citation placement (report only)", "Low", sent.strip(),
+                    "Citation is mid-sentence (%s). Consider a narrative form if the author wants to name the source; "
+                    "not changed automatically." % detail)
     # structural
     for p in P:
         t = p.text.strip()
@@ -2172,7 +2283,22 @@ def build_flags(doc, jobs, cfg, backends, variant):
 
 
 # ----------------------------------------------------------------------------------------------
-def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, corrected_paras=None):
+def final_readback_check(out_docx, jobs):
+    """Task 7: reopen the saved DOCX and confirm each sentence that carries an applied edit is present in it,
+    using the sentence's FINAL text (after citation, rule, opener, model and trim stages). Sentences deleted by the
+    word-limit trim are excluded: their removal is reported in the Changes sheet."""
+    from docx import Document as _Doc
+    text = "\n".join(p.text for p in _Doc(out_docx).paragraphs)
+    norm = lambda s: re.sub(r"\s+", " ", s).strip()
+    body = norm(text)
+    targets = [j for j in jobs if not j.deleted and any(e.status == "Applied" for e in j.edits) and j.final.strip()]
+    missing = [j for j in targets if norm(j.final) not in body]
+    return dict(check="Every applied correction is present in the saved DOCX (read-back, final sentence text)",
+                passed=not missing,
+                detail="%d of %d corrected sentences found in the saved file" % (len(targets) - len(missing), len(targets)))
+
+
+def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, corrected_paras=None, trim=None):
     res = []
     corrected_paras = corrected_paras or {}
     zo, zn = zipfile.ZipFile(orig_path), zipfile.ZipFile(new_path)
@@ -2212,10 +2338,100 @@ def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, correcte
         if kinds.get(i) != "body" and a != b and not (cfg.edit_tables and kinds.get(i) == "table"):
             locked_ok = False
     res.append(("Headings, TOC, tables, captions, references untouched", locked_ok, "locked paragraphs compared"))
+    res.extend(docx_word_and_boundary_checks(ro, rn, cfg, trim, new_path=new_path, orig_path=orig_path))
     return [dict(check=c, passed=bool(ok), detail=d) for c, ok, d in res]
 
 
+def _body_word_count(root):
+    """Words in body-kind paragraphs of a document.xml root (visible text), as the word limit counts them."""
+    total = 0
+    for p in root.iter(q("p")):
+        txt = visible_text(p)
+        if txt.strip():
+            total += len(txt.split())
+    return total
+
+
+def body_count_of_docx(path, cfg=None):
+    """Body word count of a saved DOCX, using the engine's own paragraph classification (COUNT_KINDS only)."""
+    d = Docx(path)
+    return sum(len(visible_text(p.el).split()) for p in d.paras if p.kind in COUNT_KINDS)
+
+
+def docx_word_and_boundary_checks(ro, rn, cfg, trim=None, new_path=None, orig_path=None):
+    """Explicit Task 9 checks on the output DOCX. Returns (check, passed, detail) tuples.
+    - Body word count of the OUTPUT lies inside the planned word range (the word limit +/- the absolute tolerance,
+      +/-20 words by default). The range comes from the trim plan, the same range the Compliance sheet uses.
+      The change against the original is reported as information only: the trim is a deliberate reduction.
+    - Paragraph boundaries are preserved: the number of non-empty paragraphs does not change.
+    """
+    tol = _tolerance_words(cfg)
+    wo = body_count_of_docx(orig_path) if orig_path else _body_word_count(ro)
+    wn = body_count_of_docx(new_path) if new_path else _body_word_count(rn)
+    diff = wn - wo
+    if trim and trim.get("lower") is not None and trim.get("upper") is not None and trim.get("before", 0) > trim["upper"]:
+        lo, hi = trim["lower"], trim["upper"]
+        inside = lo <= wn <= hi
+        rng = "planned range %d-%d" % (lo, hi)
+    else:
+        inside = abs(diff) <= tol
+        rng = "document within range or no trim plan; change vs original"
+    out = [("Output body word count within +/-%d words of the target" % tol, inside,
+            "%d words (%s); original %d, change %+d" % (wn, rng, wo, diff))]
+    no_ = sum(1 for p in ro.iter(q("p")) if visible_text(p).strip())
+    nn_ = sum(1 for p in rn.iter(q("p")) if visible_text(p).strip())
+    out.append(("Non-empty paragraph boundaries preserved", no_ == nn_, "%d -> %d non-empty paragraphs" % (no_, nn_)))
+    return out
+
+
 # ----------------------------------------------------------------------------------------------
+def correction_outcomes(edits):
+    """Model-neutral reporting (Task 8). Maps every edit to a user category and a final outcome.
+
+    Outcome is one of: Applied (genuine change in the document), Unchanged (candidate identical to the original,
+    not counted), Rolled back (a candidate failed a gate; the original stayed), Rejected (all attempts failed;
+    unresolved for the author), Retry-recovered (applied only after an earlier attempt was rolled back).
+    Returns a list of dict rows; nothing names a model or provider."""
+    def category(kind):
+        if kind.startswith("Grammar / spelling"):
+            return "Grammar and spelling"
+        if kind.startswith("Sentence opener"):
+            return "Sentence opening"
+        if kind.startswith("Short sentence"):
+            return "Short sentence"
+        if kind.startswith("Academic tone"):
+            return "Academic wording"
+        if kind == "Humanization":
+            return "Wording polish"
+        return "Other"
+
+    rows = []
+    for e in edits:
+        if e.status == "Applied":
+            outcome = "Retry-recovered" if "retry" in (e.label or "").lower() or "(retry" in e.kind else "Applied"
+        elif e.status == "Unchanged":
+            outcome = "Unchanged"
+        elif e.status == "Rejected":
+            outcome = "Unresolved"
+        elif e.status == "Rolled back":
+            outcome = "Rolled back"
+        else:
+            outcome = e.status or "Other"
+        retry = 1 if "(retry" in e.kind or "(retry" in (e.label or "") else 0
+        rows.append(dict(id=e.id, category=category(e.kind), outcome=outcome, section=e.section, para=e.para,
+                         original=e.sentence_before, corrected=e.sentence_after, reason=e.reason or "",
+                         retry=retry))
+    return rows
+
+
+def outcome_summary(rows):
+    """Counts by outcome and by category, derived only from the rows above."""
+    by_outcome = Counter(r["outcome"] for r in rows)
+    by_cat = Counter((r["category"], r["outcome"]) for r in rows)
+    return dict(by_outcome=dict(by_outcome),
+                by_category={"%s | %s" % k: v for k, v in sorted(by_cat.items())})
+
+
 def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -2355,6 +2571,14 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
     sheet(wb.create_sheet("By Section"),
           ["Section", "Paragraphs", "Body paragraphs checked", "Paragraphs improved", "Edits applied", "Edits rolled back",
            "Items flagged", "What was improved"], rows, [48, 11, 14, 13, 10, 10, 10, 70])
+
+    # Outcomes (Task 8): every edit with category, final outcome, retry flag and the reason.
+    out_rows = correction_outcomes(edits)
+    sheet(wb.create_sheet("Outcomes"), ["ID", "Section", "Paragraph #", "Category", "Outcome", "Retry",
+                                        "Original sentence", "Corrected sentence", "Reason"],
+          [[r["id"], r["section"], r["para"], r["category"], r["outcome"], r["retry"], r["original"],
+            r["corrected"], r["reason"]] for r in out_rows],
+          [6, 28, 9, 22, 16, 8, 60, 60, 40])
 
     # Changes ----------------------------------------------------------------------------------
     rows = []

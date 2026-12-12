@@ -334,4 +334,43 @@ def _attempt_ladder(sentence, prior_sentences):
                         "reason": "conversational opener '%s' replaced" % opener})
             out = [o for o in out if o.get("candidate")]
             break
+    if not out:
+        out = _mandatory_openers(s)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Mandatory vague / conversational openers. Each rule only rearranges words already in the sentence.
+# ---------------------------------------------------------------------------------------------
+_TOGETHER_RX = re.compile(r"^together\s*,?\s+(?P<subj>(?:these|those|this|the|both|all)\b[\s\S]+)$", re.I)
+_THERE_ARE_HOWEVER_RX = re.compile(r"^there\s+(?P<verb>is|are)\s*,\s*(?P<adv>however|nevertheless|nonetheless)\s*,\s*"
+                                   r"(?P<rest>[\s\S]+)$", re.I)
+_LOOKING_AT_RX = re.compile(r"^looking\s+at\s+(?P<obj>[^,]+?)\s*,\s*(?P<rest>[\s\S]+)$", re.I)
+
+
+def _mandatory_openers(sentence):
+    """Return a list of attempt dicts (attempt, candidate, reason) for the mandatory vague openers."""
+    s = sentence.strip()
+    out = []
+    m = _TOGETHER_RX.match(s)
+    if m:
+        # "Together these methods move X" -> "These methods move X": the subject is kept and the vague
+        # opener is removed. No word is added.
+        out.append({"attempt": 1, "candidate": _cap(m.group("subj")),
+                    "reason": "vague 'Together' opener removed; subject kept"})
+    m = _LOOKING_AT_RX.match(s)
+    if m and m.group("rest").strip():
+        # "Looking at the data, the trend is clear." -> "The trend is clear." Only when the object already
+        # appears in the main clause, so the opener is redundant and removing it loses no content.
+        obj = m.group("obj").strip()
+        core = re.sub(r"^(?:the|these|those|this|a|an)\s+", "", obj, flags=re.I).strip().lower()
+        if core and core in m.group("rest").lower():
+            out.append({"attempt": 1, "candidate": _cap(m.group("rest").strip()),
+                        "reason": "redundant 'Looking at' opener removed; object already in main clause"})
+    m = _THERE_ARE_HOWEVER_RX.match(s)
+    if m:
+        # "There are, however, limitations." -> "However, there are limitations." Same words, reordered.
+        out.append({"attempt": 1, "candidate": "%s, there %s %s" % (
+            _cap(m.group("adv")), m.group("verb").lower(), m.group("rest")),
+            "reason": "'There are, however,' reordered to a direct contrast opener"})
     return out

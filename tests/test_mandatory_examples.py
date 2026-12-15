@@ -32,9 +32,15 @@ class MandatoryOpeners(unittest.TestCase):
         self.assertIn("The combined use of the three types of analytics supports ConnectTel’s strategic "
                       "decisions more effectively than any one alone.", out)
 
-    def test_there_are_however_writeback(self):
+    def test_there_are_however_comma_form_kept(self):
+        # Correct writing: "There are, however, limitations." is not reordered (contextual validation).
         out = written("There are, however, limitations.")
-        self.assertIn("However, there are limitations.", out)
+        self.assertIn("There are, however, limitations.", out)
+        self.assertNotIn("However, there are limitations.", out)
+
+    def test_there_are_however_missing_comma_repaired(self):
+        out = written("There are however several limitations.")
+        self.assertIn("There are, however, several limitations.", out)
 
     def test_choice_of_technique_not_invented_without_context(self):
         # Only a neighbour's topic may anchor the reword. With no neighbour, the sentence must stay as written.

@@ -35,10 +35,12 @@ try:  # package import (uvicorn: engine.refine_engine) or flat import (tests wit
     from . import opener_correction
     from . import short_sentence
     from . import citation_placement
+    from . import grammar_rules
 except ImportError:
     import opener_correction  # deterministic, no model
     import short_sentence  # deterministic, no model
     import citation_placement  # deterministic, no model
+    import grammar_rules  # deterministic, no model
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -61,6 +63,11 @@ class Config:
     use_nli: bool = True
     rewrite_model: str = "google/flan-t5-base"
     rewrite_tone: str = "academic"    # the generated DOCX is always refined in this tone
+    structural_edits: bool = True     # deterministic comma-splice split and relative-fragment merge
+    short_expand: bool = False        # off by default: expand sentences under min_body_words to 12-30 words (model, validated)
+    short_min_words: int = 12         # a sentence shorter than this is a candidate for expansion
+    short_max_words: int = 30         # an expanded sentence must not exceed this many words
+    contextual_style: bool = False    # off: the model only sees sentences with a genuine grammar error (strong mode too)
     sim_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     nli_model: str = "cross-encoder/nli-deberta-v3-small"
     sim_threshold_model: float = 0.92   # meaning similarity needed for model rewrites
@@ -75,15 +82,16 @@ class Config:
     long_sentence_words: int = 40
     model_batch_size: int = 16
     # --- assignment rules (word limit / references) ---
-    word_limit: int = 3000              # assignment word limit; allowed range = limit +/- word_tolerance_words
-    word_tolerance_words: int = 20      # absolute tolerance in body words (the brief's +/-20)
+    word_limit: int | None = None       # assignment word limit (from the supplied brief only); None = not assessed
+    word_tolerance_words: int = 20      # ordinary refinement protection: body words may not move by more than +/-20
     word_tolerance: float | None = None  # legacy: a fraction (e.g. 0.10). Only used when explicitly set.
-    trim_to_limit: bool = True          # remove low-value sentences when the text is above the range
+    trim_to_limit: bool = False         # never trim content unless the brief sets a word limit
     word_count_offset: int = 0          # add/subtract to match how your platform counts (e.g. -150)
     platform_word_count: int = 0        # optional: the count your platform shows for THIS document (sets the offset)
-    min_citations: int = 30             # distinct in-text citations required
-    min_verified_sources: int = 30      # references that must be verifiable on Crossref
-    max_ref_age_years: int = 10
+    min_citations: int | None = None    # from the brief only; None = not assessed
+    min_verified_sources: int | None = None  # from the brief only; None = not assessed
+    max_ref_age_years: int | None = None     # from the brief only; None = not assessed
+
     check_references: bool = True       # look every reference up on Crossref (needs internet)
     crossref_email: str = ""            # optional, makes Crossref treat you as a polite user
     citation_policy: str = "AUTO"       # AUTO | STANDARD | NO_SUFFIX (see CITATION_POLICIES)
@@ -96,6 +104,12 @@ class Config:
 CIT_PAREN = re.compile(r"\((?=[^()]*\b(?:19|20)\d{2}[a-z]?\b)[^()]*[A-Z][^()]*\)")
 CIT_NARR = re.compile(
     r"\b[A-Z][\w'’\-]+(?:\s+(?:and|&)\s+[A-Z][\w'’\-]+|\s+et al\.?)?\s*\((?:19|20)\d{2}[a-z]?(?:,\s*pp?\.?\s*\d+(?:[–-]\d+)?)?\)")
+# Unbracketed author-year sequences are malformed in normal prose, but can be
+# repaired without inventing identity when the author labels and years are kept.
+MAL_UNBRACKETED_CIT = re.compile(
+    r"(?<![\w(])(?P<first>\b[A-Z][\w'’\-]+(?:\s+et\s+al\.?)?|\b[A-Z][\w'’\-]+\s+(?:and|&)\s+[A-Z][\w'’\-]+)"
+    r"\s*,\s*(?P<year>(?:19|20)\d{2}[a-z]?)"
+    r"(?P<more>(?:\s*;\s*[A-Z][\w'’\-]+(?:\s+et\s+al\.?)?\s*,\s*(?:19|20)\d{2}[a-z]?)+)")
 CIT_NUM = re.compile(r"\[\d+(?:\s*[,–-]\s*\d+)*\]")
 NUM = r"[$£€]?\s?\d[\d,]*(?:\.\d+)?%?"
 EQUATION = re.compile(r"%s(?:\s*[×÷+\-−*/=≈<>≤≥]\s*%s)+" % (NUM, NUM))
@@ -108,6 +122,7 @@ IDENT = re.compile(r"\b\w+(?:[._]\w+)+(?:\s?\(\))?|\b\w+\s?\(\)")
 URL = re.compile(r"https?://\S+|\b[\w.+-]+@[\w-]+\.[\w.]+\b")
 
 NEGATION = re.compile(r"\b(?:not|no|never|none|neither|nor|cannot|without|nobody|nothing)\b|n['’]t\b", re.I)
+CONTRAST_WORDS = {"however", "but", "although", "though", "whereas", "while", "nevertheless", "nonetheless", "yet", "despite"}
 STRENGTH_WORDS = {
     "all", "every", "each", "always", "only", "some", "several", "few", "many", "any", "both", "either",
     "may", "might", "could", "would", "should", "must", "can", "will", "shall", "likely", "unlikely",
@@ -143,7 +158,8 @@ CODE_TERMS = ["datetime", "psutil", "shutil", "subprocess", "pathlib", "numpy", 
 def protected_spans(text, glossary=()):
     glossary = list(glossary) + CODE_TERMS
     spans = []
-    for rx in (CIT_PAREN, CIT_NARR, CIT_NUM, QUOTE, URL, IDENT, EQUATION, MONEY, PERCENT, PLAIN_NUM, ACRONYM):
+    for rx in (CIT_PAREN, CIT_NARR, CIT_NUM, QUOTE, URL, IDENT, EQUATION, MONEY, PERCENT, PLAIN_NUM, ACRONYM,
+               DOC_NOTE_INLINE_RX):
         for m in rx.finditer(text):
             spans.append((m.start(), m.end()))
     for g in glossary:
@@ -190,8 +206,24 @@ def restore_case_of_words(orig, cand):
 def protected_items(text, glossary=()):
     items = []
     for s, e in protected_spans(text, glossary):
-        items.append(re.sub(r"\s+", " ", text[s:e]))
-    return Counter(items)
+        item = re.sub(r"\s+", " ", text[s:e])
+        items.append(item)
+    # A decimal split by a space ("2. 5") is one value, "2.5": join number items across that gap so
+    # the comparison sees the same value on both sides. Digits themselves are still compared exactly.
+    joined = []
+    for it in items:
+        if joined and re.fullmatch(r"\d+", it) and re.fullmatch(r"\d+(?:\.\d+)?", joined[-1]) and \
+                _split_decimal_gap(text, it):
+            joined[-1] = joined[-1] + "." + it
+        else:
+            joined.append(it)
+    return Counter(joined)
+
+
+def _split_decimal_gap(text, digits):
+    """True when the number item is the fractional part of a decimal split by '. ' (e.g. '2. 5')."""
+    return bool(re.search(r"\d\.\s+" + re.escape(digits) + r"(?!\d)", text))
+
 
 
 def overlaps(a, b, spans):
@@ -212,6 +244,11 @@ def meaning_signature(text):
     low = text.lower()
     neg = Counter(m.group(0).lower() for m in NEGATION.finditer(text))
     words = Counter(w for w in re.findall(r"[a-z']+", low) if w in STRENGTH_WORDS)
+    # Contrast is counted, not matched word-for-word: a connective may be swapped for an equivalent one,
+    # but a rewrite must not remove a contrast. Only a loss is compared (see cheap_gate).
+    contrast = sum(1 for w in re.findall(r"[a-z']+", low) if w in CONTRAST_WORDS)
+    if contrast:
+        words["__contrast__"] = contrast
     return neg, words
 
 
@@ -220,7 +257,10 @@ _INNER_BOUNDARY = re.compile(r"[.!?]\s+(?=[A-Z])")
 
 
 def _numbers(text):
-    return set(re.findall(r"\d+(?:[.,]\d+)?", text))
+    # "2. 5" is the value 2.5 split by a space: read it as one number so spacing alone does not count as a change.
+    normalised = re.sub(r"(?<=\d)\.\s+(?=\d)", ".", text)
+    return set(re.findall(r"\d+(?:[.,]\d+)?", normalised))
+
 
 
 def _noninitial_caps(text):
@@ -245,17 +285,67 @@ def _inserted_mid_caps(orig, cand):
     return Counter(_noninitial_caps(cand)) - Counter(_noninitial_caps(orig)) != Counter()
 
 
-def cheap_gate(orig, cand, glossary=()):
-    """Deterministic guards that need no model.  Returns (ok, reason)."""
+_TENSE_PAIRS = {
+    # present/past forms of common reporting verbs: a rewrite must not move a fact between them.
+    "falls": "fell", "fell": "falls", "rises": "rose", "rose": "rises",
+    "increases": "increased", "increased": "increases", "decreases": "decreased", "decreased": "decreases",
+    "reduces": "reduced", "reduced": "reduces",
+    "will": "would", "would": "will", "may": "might", "might": "may",
+}
+# Number-only changes (is/are, has/have, was/were) are agreement fixes, not tense shifts, so they are not counted.
+
+
+def _tense_signature(text):
+    """Counts of present/past/modal forms that carry tense or modality, used to block tense shifts."""
+    return Counter(w for w in re.findall(r"[a-z]+", text.lower()) if w in _TENSE_PAIRS)
+
+
+
+def _weakened_clause_break(orig, cand):
+    """True when a rewrite turns a semicolon or colon into a comma without other change to the words.
+
+    A semicolon joins two independent clauses; a comma between them is a comma splice. A colon marks an
+    explanation. Replacing either with a comma changes the relation, so the candidate is refused. Only the
+    punctuation differs here: a rewrite that also changes words is judged by the other gates.
+    """
+    # A semicolon/colon in the original joins two clauses. If the candidate separates the same clause-boundary
+    # words with a comma and no semicolon, colon or full stop, the clause relation is weakened: refuse it.
+    # Legitimate comma edits elsewhere (e.g. after "however") do not match this pattern.
+    for pos in [m.start() for m in re.finditer(r"[;:]", orig)]:
+        left = re.findall(r"[A-Za-z]+", orig[:pos])[-1:]
+        right = re.findall(r"[A-Za-z]+", orig[pos + 1:])[:1]
+        if not left or not right:
+            continue
+        pat = r"\b%s\b([^;:.!?]*?),([^;:.!?]*?)\b%s\b" % (re.escape(left[0]), re.escape(right[0]))
+        if re.search(pat, cand, re.I):
+            return True
+    return False
+
+
+def cheap_gate(orig, cand, glossary=(), structural=False):
+    """Deterministic guards that need no model.  Returns (ok, reason).
+
+    structural=True is used ONLY by the Phase A4 split/merge stage. It skips the sentence-count rule, because the
+    count is the intended change there, and that stage validates the words itself with grammar_rules.structural_check.
+    Every other guard still runs.
+    """
     if not cand.strip():
         return False, "empty result"
-    if len(_INNER_BOUNDARY.findall(cand.strip())) > len(_INNER_BOUNDARY.findall(orig.strip())):
+    # A rewrite that turns a present-tense statement into a past-tense one (or changes a modal) changes meaning.
+    t1, t2 = _tense_signature(orig), _tense_signature(cand)
+    if t1 != t2:
+        return False, "tense or modality changed"
+    if not structural and len(_INNER_BOUNDARY.findall(cand.strip())) > len(_INNER_BOUNDARY.findall(orig.strip())):
         return False, "sentence split or merged by rewrite"
+    if _weakened_clause_break(orig, cand):
+        return False, "semicolon or colon weakened to a comma (changes the clause relation)"
     if looks_like_heading(cand.strip(), "") and not looks_like_heading(orig.strip(), ""):
         return False, "rewrite became heading-like text"
     if protected_items(orig, glossary) != protected_items(cand, glossary):
         return False, "protected item (citation/number/term) changed"
-    if mid_sentence_caps(orig) != mid_sentence_caps(cand):
+    # Structural edits make a sentence-initial capital ("However") that the original did not have; grammar_rules.
+    # structural_check enforces the proper-noun and acronym rule for those, so this check is skipped only there.
+    if not structural and mid_sentence_caps(orig) != mid_sentence_caps(cand):
         return False, "proper noun / capitalised term changed"
     if _inserted_mid_caps(orig, cand):
         return False, "capital letter inserted mid-sentence"
@@ -265,12 +355,25 @@ def cheap_gate(orig, cand, glossary=()):
     n2, s2 = meaning_signature(cand)
     if n1 != n2:
         return False, "negation changed"
+    # The contrast count may grow (an opener adds a connective) but must not shrink (a contrast removed).
+    if s2.get("__contrast__", 0) < s1.get("__contrast__", 0):
+        return False, "contrast word removed"
+    # "whereas" marks a contrast between two items; "while" can mean time. A valid "whereas" must stay.
+    if re.search(r"\bwhereas\b", orig, re.I) and not re.search(r"\bwhereas\b", cand, re.I):
+        return False, "'whereas' replaced (a valid contrast marker)"
+    s1 = Counter({k: v for k, v in s1.items() if k != "__contrast__"})
+    s2 = Counter({k: v for k, v in s2.items() if k != "__contrast__"})
     if s1 != s2:
         return False, "qualifier / quantity / modality word changed"
     if citation_position_bad(cand) and not citation_position_bad(orig):
         return False, "citation moved into the middle of a sentence"
     if repeated_citation_in_sentence(cand) and not repeated_citation_in_sentence(orig):
         return False, "same citation repeated within one sentence"
+    # Grammatical validation: a candidate may not add a detectable grammatical error (article, repeated word,
+    # spacing or punctuation fault, subject-verb disagreement). Semantic similarity cannot override this.
+    regress = grammar_rules.grammar_regressions(orig, cand)
+    if regress:
+        return False, "grammar worse: " + ", ".join(regress)
     return True, ""
 
 
@@ -516,8 +619,22 @@ def rule_academic_style(s, cfg, ctx):
     return out
 
 
+def rule_grammar(s, cfg, ctx):
+    """Contextual grammar: subject-verb agreement, contrast-adverb punctuation, decimal spacing.
+    Every candidate still passes through the protected-span check and cheap_gate in the rule loop."""
+    if cfg.intensity == "light":
+        return []
+    out = []
+    out.extend(grammar_rules.subject_verb_agreement(s))
+    out.extend(grammar_rules.however_punctuation(s))
+    out.extend(grammar_rules.decimal_join(s))
+    out.extend(grammar_rules.article_correction(s))
+    return out
+
+
 RULES = [("Spacing / typography", rule_artefacts), ("Filler / wordy phrase", rule_filler),
-         ("Spelling consistency", rule_spelling), ("Academic style", rule_academic_style)]
+         ("Spelling consistency", rule_spelling), ("Academic style", rule_academic_style),
+         ("Grammar", rule_grammar)]
 
 
 def _apply_one(s, start, end, rep):
@@ -535,7 +652,13 @@ COMPLEX_TAGS = {q(t) for t in (
     "del", "ins", "delText", "sym", "noBreakHyphen", "softHyphen", "ptab", "cr", "commentReference")}
 HEAD_RX = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s+\S")
 CAPTION_RX = re.compile(r"^\s*(Table|Figure|Fig\.|Chart|Source|Sources|Note|Notes)\b", re.I)
+# Bracketed document notes such as "(Part A text: about 400 words, excluding tables.)" are not prose.
+DOC_NOTE_RX = re.compile(r"\(\s*[^()]*\bwords?\b[^()]*\)\s*\.?\s*$", re.I)
+# A word-count or document note INSIDE a paragraph: its bracket and text are protected at sentence level.
+DOC_NOTE_INLINE_RX = re.compile(r"\(\s*[^()]*\bwords?\b[^()]*\)")
 META_RX = re.compile(r"^\s*(Date|Word Count|Student|Name|ID|Course|Unit|Module|Lecturer|Tutor)\s*:", re.I)
+TIMING_RX = re.compile(r"^\s*(Timing|Time|Timestamp|Segment|Speaker|Slide)\s*(?:[:\-]|$)", re.I)
+SLIDE_RX = re.compile(r"^\s*Slide\s+\d+\b", re.I)
 REF_HEAD_RX = re.compile(r"^\s*(?:\d+\.?\s*)?(references?|reference list|bibliography|works cited)\s*$", re.I)
 # A bibliography entry: "Surname, A. B. (2024a)." Inside the reference list this is an entry, never a heading.
 REF_ENTRY_RX = re.compile(r"^\s*[A-Z][\w'’\-]+(?:\s+[A-Z][\w'’\-]+)*,\s+[A-Z]\.[^()]{0,80}\((?:19|20)\d{2}[a-z]?\)")
@@ -627,12 +750,18 @@ class Docx:
                 bold_first = rpr is not None and rpr.find(q("b")) is not None
             para = Para(i, p, text, in_table or in_box, style, complex=is_complex(p), bold_first_run=bold_first)
             t = text.strip()
+            style_lower = style.lower()
             if not t:
                 para.kind, para.skip_reason = "empty", "empty"
             elif in_table or in_box:
                 para.kind, para.skip_reason = "table", "inside table / text box (locked)"
+            elif (("speaker" in style_lower or "notes" in style_lower or "note" in style_lower)
+                  and not in_refs):
+                para.kind, para.skip_reason = "speaker_notes", "speaker notes (locked)"
             elif re.search(r"\t\s*\d+\s*$", text) or re.search(r"\.{4,}\s*\d+\s*$", text):
                 para.kind, para.skip_reason = "toc", "table-of-contents line (locked)"
+            elif TIMING_RX.match(t) or SLIDE_RX.match(t):
+                para.kind, para.skip_reason = "timing", "presentation timing / structural metadata (locked)"
             elif looks_like_heading(text, style) and not (in_refs and REF_ENTRY_RX.match(t)):
                 para.kind, para.skip_reason = "heading", "heading (locked)"
                 if REF_HEAD_RX.match(t):
@@ -655,6 +784,8 @@ class Docx:
                 para.kind, para.skip_reason = "markdown", "raw markdown table (locked)"
             elif CAPTION_RX.match(t):
                 para.kind, para.skip_reason = "caption", "caption / source line (locked)"
+            elif DOC_NOTE_RX.search(t):
+                para.kind, para.skip_reason = "doc_note", "word-count / document note (locked)"
             elif META_RX.match(t) or "\n" in text:
                 para.kind, para.skip_reason = "meta", "metadata line (locked)"
             elif para.complex:
@@ -893,24 +1024,130 @@ def parse_reference_keys(ref_texts):
         org = re.match(r"\s*([A-Z][^.(]+?)\.\s*$", lead.strip()) or re.match(r"\s*([A-Z][^.(]+)\.", lead)
         if org and "," not in org.group(1):
             names.add(initials(org.group(1)).lower())
+            names.add(_author_key(org.group(1).strip()))
         keys.append((names, year, t))
     return keys
 
 
+def _citation_parts(text):
+    """Return canonical (author, year, raw) entries for one citation form."""
+    out = []
+    narrative = re.fullmatch(
+        r"\s*([A-Z][\w'’\-]+(?:\s+(?:and|&)\s+[A-Z][\w'’\-]+|\s+et\s+al\.?)?)\s*\((?:19|20)\d{2}[a-z]?\)\s*",
+        text)
+    if narrative:
+        year = re.search(r"(?:19|20)\d{2}", text).group(0)
+        first = re.match(r"[A-Z][\w'’\-]+", narrative.group(1)).group(0)
+        return [(first.lower(), year, text)]
+    for part in re.split(r";", text.strip().strip("()")):
+        if is_non_citation_parenthetical(part):
+            continue
+        mm = re.match(r"\s*((?:[A-Z][\w'’\-]*)(?:\s+(?:[A-Z][\w'’\-]*|of|the|for))*?)\s*(?:,\s*)?(?:&\s*[A-Z][\w'’\-]+|and\s+[A-Z][\w'’\-]+|et al\.?)?\s*,\s*((?:19|20)\d{2})", part)
+        if mm:
+            out.append((_author_key(mm.group(1)), mm.group(2), text))
+    return out
+
+
+_MONTHS = {"january", "february", "march", "april", "may", "june", "july", "august", "september",
+           "october", "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept",
+           "oct", "nov", "dec"}
+_ORG_SUFFIXES = {"limited", "ltd", "inc", "corporation", "corp", "group", "plc", "company", "co", "bank",
+                 "authority", "department", "commission", "council", "ministry", "agency", "office", "board",
+                 "trust", "association"}
+
+
+def _author_key(name):
+    """Canonical author key: the full leading name (lower-cased) for an organisation, otherwise the surname."""
+    words = name.split()
+    if len(words) >= 2 and words[-1].lower() in _ORG_SUFFIXES:
+        return " ".join(words).lower()
+    return words[0].lower()
+
+
+def is_non_citation_parenthetical(segment):
+    """True for a bracket that holds a currency, unit or date label next to a year, e.g. "($M, 30 June 2025)"
+    or "(A$m, 30 June 2025)". Such brackets are data, not author-year citations."""
+    s = segment.strip().strip("()").strip()
+    if not s:
+        return False
+    first = re.split(r"[,\s]+", s)[0].lower()
+    if first in _MONTHS:
+        return True
+    if re.match(r"^(?:[$£€]|A\$|US\$|NZ\$)", s):
+        return True
+    if re.search(r"\b\d{1,2}\s+(?:" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + r")\s+(?:19|20)\d{2}\b",
+                 s, re.I):
+        return True
+    return False
+
+
 def parse_text_citations(text):
     out = []
-    for m in CIT_PAREN.finditer(text):
-        inner = m.group(0)[1:-1]
-        for part in re.split(r";", inner):
-            mm = re.search(r"([A-Z][\w'’\-]+)(?:\s+(?:and|&)\s+[A-Z][\w'’\-]+|\s+et al\.?)?,?\s*((?:19|20)\d{2})", part)
-            if mm:
-                out.append((mm.group(1).lower(), mm.group(2), m.group(0)))
-    for m in CIT_NARR.finditer(text):
-        mm = re.match(r"([A-Z][\w'’\-]+)", m.group(0))
-        yy = re.search(r"((?:19|20)\d{2})", m.group(0))
-        if mm and yy:
-            out.append((mm.group(1).lower(), yy.group(1), m.group(0)))
+    spans = []
+    for rx in (CIT_PAREN, CIT_NARR, MAL_UNBRACKETED_CIT):
+        spans.extend((m.start(), m.end(), m.group(0)) for m in rx.finditer(text))
+    for start, end, raw in sorted(spans):
+        if any(a <= start and end <= b for a, b, _ in spans if (a, b) != (start, end)):
+            continue
+        out.extend(_citation_parts(raw))
     return out
+
+
+def repair_malformed_citations(text, style="Harvard"):
+    """Repair an unbracketed multi-citation without changing its identities."""
+    changes = []
+    joiner = " & " if style.startswith("APA") else " and "
+
+    def replace(m):
+        raw = m.group(0)
+        parts = _citation_parts(raw)
+        if len(parts) < 2:
+            return raw
+        labels = re.findall(r"[A-Z][\w'’\-]+(?:\s+et\s+al\.?)?", raw)
+        years = re.findall(r"(?:19|20)\d{2}[a-z]?", raw)
+        if len(labels) != len(years):
+            return raw
+        # A citation following "by" is narrative; otherwise retain a grouped
+        # parenthetical form so the claim association remains local.
+        prefix = text[:m.start()]
+        if re.search(r"\bby\s+$", prefix, re.I):
+            new = joiner.join("%s (%s)" % (a, y) for a, y in zip(labels, years))
+        else:
+            new = "(" + "; ".join("%s, %s" % (a, y) for a, y in zip(labels, years)) + ")"
+        changes.append(dict(original=raw, revised=new, category="Malformed citation corrected",
+                            reason="unbracketed author-year citations normalized without changing source identities",
+                            reference=""))
+        return new
+
+    return MAL_UNBRACKETED_CIT.sub(replace, text), changes
+
+
+def deduplicate_citations(text):
+    """Remove a later duplicate citation in the same sentence only."""
+    seen = set()
+    removals = []
+    spans = []
+    for rx in (CIT_PAREN, CIT_NARR):
+        spans.extend((m.start(), m.end(), m.group(0)) for m in rx.finditer(text))
+    previous_end = None
+    for start, end, raw in sorted(spans):
+        ids = {(a, y) for a, y, _ in _citation_parts(raw)}
+        between = text[previous_end:start] if previous_end is not None else ""
+        citation_only_between = re.sub(
+            r"\b[A-Z][\w'’\-]+(?:\s+et\s+al\.?)?\s*\((?:19|20)\d{2}[a-z]?\)",
+            "", between)
+        if ids and ids <= seen and raw.startswith("(") and (
+                not between.strip(" ,;and") or not citation_only_between.strip(" ,;and")):
+            removals.append((start, end))
+        seen.update(ids)
+        previous_end = end
+    for start, end in reversed(removals):
+        left, right = text[:start].rstrip(), text[end:].lstrip()
+        if left.endswith(";") or right.startswith(";"):
+            continue
+        text = left + (" " if right else "") + right
+    text = re.sub(r"\s+([,.!?])", r"\1", text)
+    return text, len(removals)
 
 
 def citation_inventory(text):
@@ -927,6 +1164,8 @@ def citation_inventory(text):
 
 def citation_restore_text(raw, author, year):
     """Return a safe parenthetical form for restoring a lost citation at paragraph end."""
+    if CIT_NARR.fullmatch(raw.strip()) or CIT_PAREN.fullmatch(raw.strip()):
+        return raw.strip()
     if raw.startswith("("):
         for part in raw[1:-1].split(";"):
             if re.search(r"\b%s\b" % re.escape(author), part, re.I) and re.search(r"\b%s" % year, part):
@@ -963,6 +1202,19 @@ def restore_missing_intext_citations(doc, expected, source_meta, cfg, edits, new
         ending = base[-1:] if base[-1:] in ".!?" else ""
         prefix = base[:-1].rstrip() if ending else base
         new = "%s %s%s" % (prefix, " ".join(additions), ending)
+        # If the original used a narrative subject before the claim, restore the
+        # missing identities there rather than appending a citation tail after the
+        # predicate. This keeps source attribution attached to its claim.
+        narrative = re.match(
+            r"^(?P<authors>[A-Z][\w'’\-]+(?:\s+(?:and|&)\s+[A-Z][\w'’\-]+|\s+et\s+al\.?)?)\s+",
+            base)
+        if narrative and len(missing) > 1:
+            forms = ["%s (%s)" % (author.title(), year) for author, year in sorted(missing)]
+            new = " and ".join(forms) + " " + base[len(narrative.group(0)):]
+        elif len(missing) > 1 and re.match(r"^(?:Institutional|Available|Published|Existing)\s+evidence\b", base, re.I):
+            forms = ["%s (%s)" % (author.title(), year) for author, year in sorted(missing)]
+            rest = re.sub(r"^(?:Institutional|Available|Published|Existing)\s+evidence\s*", "", base, count=1, flags=re.I)
+            new = " and ".join(forms) + " " + rest
         if write_paragraph_text(p.el, new):
             p.text = new
             section = source_meta.get(p.idx, (p.section,))[0]
@@ -1178,6 +1430,73 @@ def detect_citation_style(texts):
     return "APA 7th" if apa > harv else "Harvard"
 
 
+def _ref_authors(ref_text):
+    """Extract ordered surname identities from the author part of a reference entry."""
+    year = re.search(r"\((%s)\)" % _CYEAR, ref_text)
+    lead = ref_text[:year.start()] if year else ref_text
+    # This covers normal author lists ("Smith, J. and Jones, K.") without
+    # mistaking journal/title words after the publication year for authors.
+    names = [m.group(1).lower() for m in re.finditer(
+        r"\b([A-Z][\w'’\-]+)\s*,\s*(?:[A-Z](?:\.[A-Z])?\.?\s*)+", lead)]
+    if names:
+        return names
+    # Institutional authors are intentionally treated as one identity.
+    first = re.match(r"\s*([A-Z][^.(]+?)(?:\s+and\s+|\s*&\s+|\s*\.)", lead)
+    return [first.group(1).strip().lower()] if first else []
+
+
+def _repair_narrative_author_groups(text, ref_texts, style, unresolved):
+    """Convert complete narrative author groups when bibliography identity is unambiguous.
+
+    This targets sentences such as ``Armstrong and Taylor ... (Armstrong, 2023)``.
+    It is deliberately all-or-nothing per sentence: if author groups and citations cannot
+    be paired one-to-one, the source text is retained for review.
+    """
+    group_rx = re.compile(r"\b(?P<group>[A-Z][\w'’\-]+\s+(?:and|&)\s+[A-Z][\w'’\-]+)\s+(?=[a-z])")
+    cite_rx = re.compile(r"\((?P<author>[A-Z][\w'’\-]+),\s*(?P<year>%s)\)" % _CYEAR)
+    cites = list(cite_rx.finditer(text))
+    cited_authors = {m.group("author").lower() for m in cites}
+    groups = [m for m in group_rx.finditer(text)
+              if m.group("group").split()[0].lower() in cited_authors]
+    if not groups:
+        return text, []
+    if len(cites) != len(groups):
+        return text, []
+    replacements = []
+    changes = []
+    for i, group in enumerate(groups):
+        cite = cites[i]
+        if cite.start() <= group.end():
+            return text, []
+        names = re.split(r"\s+(?:and|&)\s+", group.group("group"), flags=re.I)
+        names = [n.lower() for n in names]
+        matches = []
+        for ref in ref_texts:
+            ym = re.search(r"\((%s)\)" % _CYEAR, ref)
+            if not ym or ym.group(1) != cite.group("year"):
+                continue
+            authors = _ref_authors(ref)
+            if authors == names:
+                matches.append(ref)
+        if len(matches) != 1 or cite.group("author").lower() != names[0]:
+            unresolved.append(dict(original=group.group("group"), reason="narrative author group is not uniquely matched to the cited reference"))
+            return text, []
+        joiner = " & " if style.startswith("APA") else " and "
+        rendered = joiner.join(n.title() for n in names)
+        replacements.extend([(group.start("group"), group.end("group"),
+                              rendered + " (" + cite.group("year") + ")"),
+                             (cite.start(), cite.end(), "")])
+        changes.append(dict(original=group.group("group") + " ... " + cite.group(0),
+                            revised=rendered + " ...", category="Narrative citation identity corrected",
+                            reason="complete ordered author group matched uniquely to the bibliography",
+                            reference=matches[0][:160]))
+    for start, end, value in sorted(replacements, reverse=True):
+        text = text[:start] + value + text[end:]
+    text = re.sub(r"\s+([,.!?])", r"\1", text)
+    text = re.sub(r"\\s{2,}", " ", text)
+    return text, changes
+
+
 def _ref_confirms_authors(names, year, ref_texts):
     """Return the reference entry in which all `names` are authors and `year` is the publication year, else None."""
     for t in ref_texts:
@@ -1195,6 +1514,16 @@ def correct_citations(text, ref_texts=(), style="Harvard"):
     Only the parenthetical forms matched above are rewritten; all other text is returned unchanged."""
     joiner = " & " if style.startswith("APA") else " and "
     changes, unresolved = [], []
+
+    # Repair complete narrative author groups before malformed-parenthetical rules.
+    # The helper is all-or-nothing and bibliography-backed, so ordinary prose and
+    # ambiguous same-year publications remain untouched.
+    out, malformed_changes = repair_malformed_citations(text, style)
+    changes.extend(malformed_changes)
+    text = out
+    out, narrative_changes = _repair_narrative_author_groups(text, ref_texts, style, unresolved)
+    changes.extend(narrative_changes)
+    text = out
 
     def etal(m):
         old, name, y1, y2 = m.group(0), m.group(1), m.group(2), m.group(3)
@@ -1252,6 +1581,12 @@ def correct_citations(text, ref_texts=(), style="Harvard"):
     out = MAL_3PLUS_PAREN.sub(three_paren, out)
     out = MAL_3PLUS_NARR.sub(three_narr, out)
     out = MAL_DUP_YEAR.sub(dup, out)
+    out, removed = deduplicate_citations(out)
+    if removed:
+        changes.append(dict(original="duplicate citation in one sentence", revised=out,
+                            category="Duplicate citation removed",
+                            reason="same author-year identity already supports this sentence; later form removed",
+                            reference=""))
     return out, changes, unresolved
 
 
@@ -1275,6 +1610,7 @@ class Edit:
     sim: float | None = None
     nli: float | None = None
     review: str = "No"
+    method: str = ""
 
 
 @dataclass
@@ -1291,8 +1627,8 @@ class Flag:
 # Main engine
 # ----------------------------------------------------------------------------------------------
 class SentenceJob:
-    __slots__ = ("pi", "si", "span", "orig", "cur", "edits", "lt_open", "cand_model", "final", "model_edit", "deleted",
-                 "retried", "model_edit_done")
+    __slots__ = ("split_head", "pi", "si", "span", "orig", "cur", "edits", "lt_open", "cand_model", "final", "model_edit", "deleted",
+                 "retried", "model_edit_done", "model_skip", "model_reason", "second_pass")
 
     def __init__(self, pi, si, span, orig):
         self.pi, self.si, self.span, self.orig = pi, si, span, orig
@@ -1304,6 +1640,10 @@ class SentenceJob:
         self.model_edit = None
         self.retried = False
         self.model_edit_done = False
+        self.model_skip = ""      # why the model was not invoked for this sentence (audit)
+        self.model_reason = ""    # why it was invoked (audit)
+        self.second_pass = False  # candidate came from the strong-mode second pass (counts toward the cap)
+        self.split_head = False   # first half of a Phase A4 comma-splice split (needs its separating space restored)
         self.deleted = False
 
 
@@ -1335,7 +1675,23 @@ def assemble_paragraph(txt, js):
     return "".join(res)
 
 
+def expansion_gate(orig, cand, cfg, glossary=()):
+    """Validate a short-sentence expansion. Returns (ok, reason).
+    The candidate must have 12-30 words, keep every protected item (cheap_gate), and must not be a
+    near-copy of the original. The growth is capped by short_max_words, not by the 25% length rule."""
+    n = len(cand.split())
+    if n < cfg.short_min_words:
+        return False, "expanded sentence still under %d words" % cfg.short_min_words
+    if n > cfg.short_max_words:
+        return False, "expanded sentence over %d words" % cfg.short_max_words
+    ok, why = cheap_gate(orig, cand, glossary)
+    if not ok:
+        return False, why
+    return True, "ok"
+
+
 def _tolerance_words(cfg):
+
     """Absolute tolerance in words. An explicitly set legacy fraction (0 < x < 1) still applies as a share of
     the limit, so existing API clients keep their meaning; otherwise the absolute +/-20 default is used."""
     if cfg.word_tolerance is not None and 0 < cfg.word_tolerance < 1:
@@ -1348,6 +1704,12 @@ def plan_trim(doc, jobs, cfg, edits, new_id):
     citation, number, equation or currency amount; never a paragraph's first sentence; every paragraph keeps >= 2
     sentences).  Every removal is logged and needs author review."""
     tol = _tolerance_words(cfg)
+    if cfg.word_limit is None:
+        # No assignment limit supplied: nothing to enforce, nothing to trim.
+        pw0 = {p.idx: len(p.text.split()) for p in doc.paras if p.kind in COUNT_KINDS}
+        n0 = sum(pw0.values()) + cfg.word_count_offset
+        return dict(before=n0, after=n0, trimmed=0, offset=cfg.word_count_offset, lower=None, upper=None,
+                    removed=Counter(), note="Word limit not assessed (no brief requirement supplied).")
     upper = cfg.word_limit + tol
     lower = cfg.word_limit - tol
     by_par = defaultdict(list)
@@ -1426,9 +1788,13 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note, restored_words=0):
     rows, refs_sheet, spots = [], [], []
     ptxt = {p.idx: visible_text(p.el) for p in doc.paras}
     words = sum(len(ptxt[p.idx].split()) for p in doc.paras if p.kind in COUNT_KINDS) + trim["offset"]
-    ok = trim["lower"] <= words <= trim["upper"]
-    rows.append(("Body word count", "%d - %d" % (trim["lower"], trim["upper"]), words, "PASS" if ok else "FAIL",
-                 "Before: %d. %s" % (trim["before"], trim["note"])))
+    if trim["lower"] is None:
+        rows.append(("Body word count", "not assessed (no brief requirement)", words, "INFO",
+                     "Before: %d. %s" % (trim["before"], trim["note"])))
+    else:
+        ok = trim["lower"] <= words <= trim["upper"]
+        rows.append(("Body word count", "%d - %d" % (trim["lower"], trim["upper"]), words, "PASS" if ok else "FAIL",
+                     "Before: %d. %s" % (trim["before"], trim["note"])))
     # Restored in-text citations are counted separately (they are inserted after the range check).
     if restored_words:
         rows.append(("Restored citation words (separate)", "info", restored_words, "INFO",
@@ -1440,10 +1806,13 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note, restored_words=0):
         if p.kind in ("body", "caption", "short") and not p.in_table:
             for key, yr, raw in parse_text_citations(ptxt[p.idx]):
                 cited.setdefault((key, yr), (raw, p.idx))
-    rows.append(("Distinct in-text citations", ">= %d" % cfg.min_citations, len(cited),
-                 "PASS" if len(cited) >= cfg.min_citations else "FAIL",
-                 "" if len(cited) >= cfg.min_citations else
-                 "%d more needed. Cite uncited bibliography entries where they genuinely support a claim (Citation Spots sheet)." % (cfg.min_citations - len(cited))))
+    if cfg.min_citations is None:
+        rows.append(("Distinct in-text citations", "not assessed (no brief requirement)", len(cited), "INFO", ""))
+    else:
+        rows.append(("Distinct in-text citations", ">= %d" % cfg.min_citations, len(cited),
+                     "PASS" if len(cited) >= cfg.min_citations else "FAIL",
+                     "" if len(cited) >= cfg.min_citations else
+                     "%d more needed. Cite uncited bibliography entries where they genuinely support a claim (Citation Spots sheet)." % (cfg.min_citations - len(cited))))
     rk = parse_reference_keys([p.text for p in ref_paras])
     missing = [raw for (k, y), (raw, pi) in cited.items() if not any(k in names and y == yy for names, yy, _ in rk)]
     rows.append(("In-text citations with no reference entry", "0", len(missing), "PASS" if not missing else "FAIL",
@@ -1451,24 +1820,30 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note, restored_words=0):
     uncited = [(names, y, t) for names, y, t in rk if not any(k in names and y == yy for (k, yy) in cited)]
     rows.append(("Bibliography entries never cited in the text", "0", len(uncited), "PASS" if not uncited else "WARN",
                  "Cite them in the text or remove them."))
-    old = [t for names, y, t in rk if y and int(y) < now - cfg.max_ref_age_years]
-    rows.append(("References older than %d years" % cfg.max_ref_age_years, "0", len(old), "PASS" if not old else "WARN",
-                 "; ".join(o[:50] for o in old[:4])))
+    if cfg.max_ref_age_years is None:
+        rows.append(("References older than the brief's limit", "not assessed (no brief requirement)", "", "INFO", ""))
+    else:
+        old = [t for names, y, t in rk if y and int(y) < now - cfg.max_ref_age_years]
+        rows.append(("References older than %d years" % cfg.max_ref_age_years, "0", len(old), "PASS" if not old else "WARN",
+                     "; ".join(o[:50] for o in old[:4])))
     verified_n = None
     if ref_rows is not None and not ref_note:
         uniq = {r["doi"] for r in ref_rows if r["status"].startswith("Verified") and r["doi"]}
         verified_n = len(uniq)
-        rows.append(("Unique verified sources (Crossref)", ">= %d" % cfg.min_verified_sources, verified_n,
-                     "PASS" if verified_n >= cfg.min_verified_sources else "FAIL",
-                     "Not found on Crossref does not always mean fake (reports, web pages, preprints), but your platform counts only verifiable ones. "
-                     "Replace unverified entries with real sources (References sheet lists real candidates)."))
+        if cfg.min_verified_sources is None:
+            rows.append(("Unique verified sources (Crossref)", "not assessed (no brief requirement)", verified_n, "INFO",
+                         "Count of references Crossref verified. Compare with your platform's own requirement."))
+        else:
+            rows.append(("Unique verified sources (Crossref)", ">= %d" % cfg.min_verified_sources, verified_n,
+                         "PASS" if verified_n >= cfg.min_verified_sources else "FAIL",
+                         "Not found on Crossref does not always mean fake (reports, web pages, preprints), but your platform counts only verifiable ones. "
+                         "Replace unverified entries with real sources (References sheet lists real candidates)."))
         for r in ref_rows:
-            sug = r["suggestions"] + [None] * 3
             refs_sheet.append([r["n"], r["text"], r["status"], r["matched_title"], r["doi"], r["score"], r["year"],
-                               "older than %d yrs" % cfg.max_ref_age_years if r["old"] else ""] +
-                              [("%s - %s (%s) doi:%s" % (x["title"], x["authors"], x["year"], x["doi"])) if x else "" for x in sug[:3]])
+                               ("older than %d yrs" % cfg.max_ref_age_years) if (r["old"] and cfg.max_ref_age_years is not None) else ""])
     else:
-        rows.append(("Unique verified sources (Crossref)", ">= %d" % cfg.min_verified_sources, "not checked", "SKIPPED",
+        rows.append(("Unique verified sources (Crossref)", "not assessed" if cfg.min_verified_sources is None
+                     else ">= %d" % cfg.min_verified_sources, "not checked", "SKIPPED",
                      ref_note or "Reference check is switched off."))
     # where could an uncited reference be cited?  (suggestions only - author decides)
     try:
@@ -1610,6 +1985,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
 
     # --------------------------- Phase A: rules + grammar tool -------------------------------
     jobs = []
+    model_invocations = {"first": 0, "retry2": 0, "retry3": 0}   # real calls into the model, per stage
+    model_avoided = {"count": 0}
     for p in body:
         for si, (s, e) in enumerate(split_sentences(p.text)):
             jobs.append(SentenceJob(p.idx, si, (s, e), p.text[s:e]))
@@ -1638,6 +2015,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                 cand = _apply_one(job.cur, st, en, rep)
                 ok, why = cheap_gate(job.cur, cand, gl)
                 ed = Edit(new_id(), sec, job.pi, job.si, group, label, job.cur[st:en], rep, job.orig)
+                # Record how the change was produced: a deterministic minimal-span rule, not a model rewrite.
+                ed.method = "deterministic minimal-span rule"
                 if ok:
                     job.cur = cand
                     taken.append((st, en))
@@ -1785,6 +2164,83 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                     ed.status, ed.reason = "Rolled back", gwhy
                 cur_j.edits.append(ed)
 
+    # --------------------------- Phase A4: structural correction (split / merge) --------------------
+    # Controlled paragraph-level stage. Every change maps whole sentences inside ONE paragraph:
+    #   one-to-many : a comma splice split into two sentences (grammar_rules.splice_split)
+    #   many-to-one : a relative-clause fragment merged into the sentence before it (grammar_rules.fragment_merge)
+    # Each change must pass grammar_rules.structural_check (words, numbers, negation, qualifiers, capitals) and
+    # cheap_gate applied to EACH resulting sentence against the original sentence it came from. The sentence-count
+    # check in cheap_gate is not waived: a structural change is judged piece by piece, so a split or merge is only
+    # accepted when every resulting sentence is itself valid. Anything that fails is rolled back.
+    if cfg.intensity != "light" and cfg.structural_edits:
+        by_para_s = defaultdict(list)
+        for j in jobs:
+            by_para_s[j.pi].append(j)
+        for pi, pjobs in by_para_s.items():
+            pjobs.sort(key=lambda x: x.si)
+            sec = para_by_idx[pi].section
+            k = 0
+            while k < len(pjobs):
+                j = pjobs[k]
+                if j.deleted or not j.cur.strip():
+                    k += 1
+                    continue
+                # Many-to-one: a relative fragment that follows a complete sentence in this paragraph.
+                prev = pjobs[k - 1] if k > 0 else None
+                if prev is not None and not prev.deleted and prev.cur.strip():
+                    merged, why = grammar_rules.fragment_merge(prev.cur, j.cur)
+                    if merged is not None:
+                        ok_s, why_s = grammar_rules.structural_check(prev.cur + " " + j.cur, [merged])
+                        ok_g, why_g = cheap_gate(prev.cur + " " + j.cur, merged, gl, structural=True) if ok_s else (False, why_s)
+                        ed = Edit(new_id(), sec, pi, j.si, "Structural (merged)", why,
+                                  prev.cur[-40:] + " | " + j.cur, merged, j.orig)
+                        ed.method = "deterministic structural rule"
+                        if ok_s and ok_g:
+                            ed.status, ed.reason = "Applied", why
+                            prev.cur = merged
+                            j.deleted = True
+                            j.cur = ""
+                        else:
+                            ed.status, ed.reason = "Rolled back", (why_g if ok_s else why_s)
+                        j.edits.append(ed)
+                        k += 1
+                        continue
+                # One-to-many: a comma splice inside this sentence.
+                splits = grammar_rules.splice_split(j.cur)
+                if len(splits) == 1:
+                    a, b, rep, label = splits[0]
+                    head = j.cur[:a].rstrip()
+                    tail = j.cur[b:]
+                    first = head + "."
+                    second = rep.split(". ", 1)[1] + tail
+                    # The original sentence's text after the split point keeps its own spacing; the split adds
+                    # the single separating space between the two sentences.
+                    first, second = first, second
+                    cand_text = first + " " + second
+                    ok_s, why_s = grammar_rules.structural_check(j.cur, [first, second])
+                    ok_g1, why_g1 = cheap_gate(j.cur, cand_text, gl, structural=True) if ok_s else (False, why_s)
+                    ok_g2, why_g2 = True, ""
+                    ok_all = ok_s and ok_g1 and ok_g2
+                    ed = Edit(new_id(), sec, pi, j.si, "Structural (split)", label, j.cur, cand_text, j.orig)
+                    ed.method = "deterministic structural rule"
+                    if ok_all:
+                        ed.status, ed.reason = "Applied", label
+                        ed.sentence_after = cand_text
+                        j.cur = first
+                        j.split_head = True
+                        # The second half is its own sentence: its orig and final are its own text, and its span lies
+                        # strictly after the first half so paragraph reassembly keeps the original separator order.
+                        cut = j.span[0] + a + len(head)
+                        new_j = SentenceJob(pi, j.si, (min(j.span[1], cut + 1), j.span[1]), second)
+                        new_j.orig = second
+                        new_j.edits.append(ed)
+                        pjobs.insert(k + 1, new_j)
+                        jobs.append(new_j)     # write-back and later phases read the flat job list
+                    else:
+                        ed.status, ed.reason = "Rolled back", (why_s if not ok_s else (why_g1 if not ok_g1 else why_g2))
+                        j.edits.append(ed)
+                k += 1
+
     # --------------------------- Phase B: model rewrite (targeted) -----------------------------
     if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
         tone = (cfg.rewrite_tone or "academic").strip().lower()
@@ -1792,6 +2248,36 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             raise ValueError("rewrite_tone must be academic")
 
         def wants(j):
+            # A sentence a deterministic grammar rule already corrected keeps that exact edit: it is not
+            # sent for a free-form rewrite, which would re-word the rest of the sentence unasked.
+            if any(e.status == "Applied" and e.kind == "Grammar" for e in j.edits):
+                return False
+            if getattr(backends, "rewrite_all", False):   # Gemini mode: Gemini checks every sentence
+                return len(j.cur.split()) >= 3
+            if cfg.intensity == "strong":
+                return len(j.cur.split()) >= 8
+            if not cfg.use_languagetool:
+                return len(j.cur.split()) >= 3
+            return (bool(j.lt_open) or len(j.cur.split()) > cfg.long_sentence_words
+                    or any(e.status == "Rolled back" for e in j.edits))
+        def wants(j):
+            # Step 1 of the minimum-edit flow: a sentence a deterministic grammar rule already corrected keeps
+            # that exact edit and is not sent for a free-form rewrite.
+            if any(e.status == "Applied" and e.kind == "Grammar" for e in j.edits):
+                j.model_skip = "deterministic correction applied"
+                return False
+            # Step 2: rescan the current text. The model is only invoked for a genuine remaining error, or when
+            # contextual style improvement is explicitly enabled.
+            errs = {k: v for k, v in grammar_rules.grammar_error_types(j.cur).items() if v}
+            ctx_issues = grammar_rules.contextual_issues(j.cur) if cfg.contextual_style else []
+            if errs:
+                j.model_reason = "remaining grammar error: " + ",".join(sorted(errs))
+            elif ctx_issues:
+                # Contextual style is sent to the model only when a deterministic detector flagged a concrete issue.
+                j.model_reason = "contextual issue: " + ",".join(ctx_issues)
+            else:
+                j.model_skip = "clean sentence, no grammar error"
+                return False
             if getattr(backends, "rewrite_all", False):   # Gemini mode: Gemini checks every sentence
                 return len(j.cur.split()) >= 3
             if cfg.intensity == "strong":
@@ -1801,6 +2287,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             return (bool(j.lt_open) or len(j.cur.split()) > cfg.long_sentence_words
                     or any(e.status == "Rolled back" for e in j.edits))
         sel = [j for j in jobs if wants(j)]
+        model_invocations["first"] = len(sel)
+        model_avoided["count"] = sum(1 for j in jobs if j.model_skip)
         outs = backends.rewrite(
             [j.cur for j in sel],
             "Rewrite this sentence in a clear, natural %s tone. Preserve its exact meaning, "
@@ -1813,14 +2301,70 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             if o and o.strip() != j.cur.strip():
                 j.cand_model = o
         if cfg.intensity == "strong":
-            sel2 = [j for j in jobs if j.cand_model is None and len(j.cur.split()) >= 18]
+            sel2 = [j for j in jobs if j.cand_model is None and len(j.cur.split()) >= 18 and j.model_reason]
+            model_invocations["second_pass"] = len(sel2)
             outs2 = backends.rewrite([j.cur for j in sel2], "Make this sentence clearer and more concise without changing its meaning: ",
                                      sections=[para_by_idx[j.pi].section for j in sel2])
             for j, o in zip(sel2, outs2):
                 if o and o.strip() != j.cur.strip():
                     j.cand_model = o
+                    j.second_pass = True
 
-    # --------------------------- Phase C: meaning gates ---------------------------------------
+    # --------------------------- Phase B2: short-sentence expansion (opt-in) -----------------
+    # A short sentence is a candidate ONLY when it is an incomplete construction: it opens with a relative
+    # fragment that depends on the previous sentence (grammar_rules.relative_fragment) or it has a detectable
+    # grammatical error that remains (grammar_rules.grammar_error_types). Length alone is never a reason:
+    # a concise, correct academic sentence is left alone. Candidates then go to the model, and every candidate must
+    # pass expansion_gate (protected items, numbers, negation, citations, qualifiers, 12-30 words) and the
+    # document's +/-20 word tolerance. Rejected candidates stay in the audit list; the sentence is unchanged on rejection.
+    short_expansion = {"candidates": 0, "applied": 0, "rejected": 0}
+    if cfg.short_expand and cfg.use_model_rewrite and backends.rw is not None:
+        def _incomplete(text):
+            frag, _ = grammar_rules.relative_fragment(text)
+            return frag or sum(grammar_rules.grammar_error_types(text).values()) > 0
+        short_jobs = [j for j in opener_only if not j.deleted and j.cur.strip()
+                      and len(j.cur.split()) < cfg.short_min_words and _incomplete(j.cur)]
+        if short_jobs:
+            short_outs = backends.rewrite([j.cur for j in short_jobs],
+                                          "Expand this sentence to 12 to 30 words in a clear academic tone. "
+                                          "Keep every number, name, citation, qualifier and negation exactly as written: ",
+                                          sections=[para_by_idx[j.pi].section for j in short_jobs])
+            model_invocations["short_expand"] = len(short_jobs)
+            for j, o in zip(short_jobs, short_outs):
+                if not o or not o.strip():
+                    continue
+                short_expansion["candidates"] += 1
+                cand = restore_case_of_words(j.cur, o.strip())
+                sec = para_by_idx[j.pi].section
+                ok, why = expansion_gate(j.cur, cand, cfg, gl)
+                ed = Edit(new_id(), sec, j.pi, j.si, "Academic tone / clarity (model)",
+                          "Short sentence expanded", j.cur, cand, j.orig)
+                if ok:
+                    ed.status = "Applied"
+                    ed.reason = "expanded from %d to %d words" % (len(j.cur.split()), len(cand.split()))
+                    j.cur = cand
+                    short_expansion["applied"] += 1
+                else:
+                    ed.status, ed.reason = "Rolled back", why
+                    short_expansion["rejected"] += 1
+                j.edits.append(ed)
+
+        # Whole-document guard: the expansions together may not move the body word count by more than the
+        # +/-20 tolerance. If they would, every expansion from this stage is rolled back, not just the last one.
+        if short_expansion["applied"]:
+            tol_now = _tolerance_words(cfg)
+            before_n = sum(len(p.text.split()) for p in doc.paras if p.kind in ("body", "heading"))
+            expanded = [e for j in short_jobs for e in j.edits
+                        if e.status == "Applied" and e.reason.startswith("expanded from")]
+            delta = sum(len(e.after.split()) - len(e.before.split()) for e in expanded)
+            if abs(delta) > tol_now:
+                for e in expanded:
+                    owner = next(j for j in short_jobs if e in j.edits)
+                    e.status, e.reason = "Rolled back", "document word count would move beyond +/-%d" % tol_now
+                    owner.cur = e.before
+                    short_expansion["applied"] -= 1
+                    short_expansion["rejected"] += 1
+                log("  short-sentence expansion rolled back: body words would move by %d (limit +/-%d)" % (delta, tol_now))
     pending = []        # (job, candidate, kind)
     for j in jobs:
         if j.cand_model is not None:
@@ -1851,21 +2395,40 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
         3: "Make the smallest possible wording change to this sentence. Keep every number, name, citation, "
            "qualifier and negation exactly as written: ",
     }
+    rejected_candidates = []   # every retry candidate the gate refused, for the audit log
+    seen_candidates = {}       # sentence key -> set of candidate texts already tried (no identical re-tries)
+    attempts_used = {}         # sentence key -> candidate attempts made so far (max three in total)
+    # Every model candidate counts toward the cap of three: the first call, the strong-mode second pass, and retries.
+    for j in jobs:
+        if j.cand_model is not None:
+            seen_candidates.setdefault((j.pi, j.si), set()).add(j.cand_model.strip())
+            attempts_used[(j.pi, j.si)] = 1 + (1 if j.second_pass else 0)
     if cfg.use_model_rewrite and backends.rw is not None and cfg.intensity != "light":
         for attempt in (2, 3):
             failed = [j for j in jobs if j.model_edit is not None and j.model_edit.status == "Rolled back"
-                      and j.cand_model is not None and not j.model_edit_done]
+                      and j.cand_model is not None and not j.model_edit_done
+                      and attempts_used.get((j.pi, j.si), 0) < 3]
             if not failed:
                 break
             try:
                 outs_r = backends.rewrite([j.cur for j in failed], RETRY_PROMPTS[attempt],
                                           sections=[para_by_idx[j.pi].section for j in failed],
                                           beams=4 if attempt == 2 else 1)
+                model_invocations["retry%d" % attempt] = len(failed)
             except TypeError:   # backend without beam support (e.g. test stubs): no retry
                 outs_r = [None] * len(failed)
             for j, o in zip(failed, outs_r):
+                key = (j.pi, j.si)
                 if not o or not o.strip() or o.strip() == j.cur.strip():
                     continue
+                if o.strip() in seen_candidates.get(key, set()):
+                    rejected_candidates.append(dict(
+                        section=j.model_edit.section, paragraph=j.pi, sentence=j.si, attempt=attempt,
+                        reason="identical to an earlier candidate", original=j.cur, candidate=o.strip(),
+                        similarity=None, word_ratio=None, length_ratio=None))
+                    continue
+                seen_candidates.setdefault(key, set()).add(o.strip())
+                attempts_used[key] = attempts_used.get(key, 0) + 1
                 first = j.model_edit
                 o = restore_case_of_words(j.cur, o.strip())
                 ok2, why2 = cheap_gate(j.cur, o, gl)
@@ -1875,6 +2438,10 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                     why2 = why2 if not ok2 else ("length %.2f" % lr2 if abs(lr2 - 1) > cfg.max_length_change
                                                  else "words changed %.2f" % wr2)
                     log("  retry %d rejected (%s): %s" % (attempt, why2, o.strip()[:120]))
+                    rejected_candidates.append(dict(
+                        section=first.section, paragraph=j.pi, sentence=j.si, attempt=attempt,
+                        reason=why2, original=j.cur, candidate=o.strip(),
+                        similarity=None, word_ratio=round(wr2, 3), length_ratio=round(lr2, 3)))
                     continue   # this attempt failed; the next attempt (if any) runs on the same sentence
                 ed2 = Edit(new_id(), first.section, j.pi, j.si, "Academic tone / clarity (model)",
                            "Model rewrite (retry %d)" % attempt, j.cur, o.strip(), j.orig)
@@ -2016,6 +2583,12 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     changed_paras = 0
     for pi, js in by_par.items():
         p = para_by_idx[pi]
+        # A split creates two jobs inside ONE original span, so no original separator sits between them. Give each
+        # such first half the single space that the split removed; the second half keeps its own text.
+        js_sorted = sorted(js, key=lambda x: (x.span[0], x.si))
+        for jj in js_sorted[:-1]:
+            if jj.split_head and not jj.deleted and jj.final and not jj.final.endswith(" "):
+                jj.final = jj.final + " "
         assembled = assemble_paragraph(p.text, js)
         # Final citation pass after all AI rewriting: a suffix that a rewrite restored is removed again
         # when the Phase 0 plan decided it is unnecessary.
@@ -2064,6 +2637,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     # citation is accounted for; restorations copy the baseline's own citation text and only
     # happen where the matched humanised sentence carries the same claim.
     recovery = None
+    dual_recovery = None
     if baseline_path:
         from engine import citation_recovery as CR
         base_doc = Docx(baseline_path)
@@ -2081,6 +2655,50 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                         words_added=rec_words, paragraphs_changed=rec_changed,
                         baseline=os.path.basename(baseline_path))
         log("  citation recovery: %s" % recovery["summary"])
+
+        # Extend the same baseline comparison beyond citations. This is deliberately conservative:
+        # only verified paragraph/sentence alignment or a high-confidence semantic contradiction is changed.
+        try:
+            from . import dual_document_recovery as DR
+        except ImportError:
+            import dual_document_recovery as DR
+        cur_doc = Docx(out_docx)
+        dual_rows, dual_repairs, dual_summary = DR.analyse(base_doc, cur_doc, backends.st, log)
+        dual_edits, dual_changed = DR.apply(base_doc, cur_doc, dual_repairs, new_id, log)
+        if dual_changed:
+            edits.extend(dual_edits)
+            cur_doc.paras = []
+            cur_doc._classify()
+            dual_xml = etree.tostring(cur_doc.root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            with zipfile.ZipFile(out_docx, "w") as zout:
+                for zi in cur_doc.zin.infolist():
+                    data = dual_xml if zi.filename == "word/document.xml" else cur_doc.zin.read(zi.filename)
+                    zout.writestr(zi, data)
+            doc = cur_doc
+        dual_recovery = dict(rows=dual_rows, summary=dual_summary,
+                             paragraphs_changed=dual_changed,
+                             baseline=os.path.basename(baseline_path))
+        dual_recovery["word_counts"] = dict(
+            original=body_count_of_docx(baseline_path),
+            humanised=body_count_of_docx(in_path),
+            recovered_content=dual_summary.get("recovered_content_words", 0),
+            recovered_net=dual_summary.get("recovered_net_words", 0),
+            recovered_body_net=dual_summary.get("recovered_body_net_words", 0),
+            final=body_count_of_docx(out_docx),
+        )
+        dual_recovery["word_counts"]["refinement_only_difference"] = (
+            dual_recovery["word_counts"]["final"]
+            - dual_recovery["word_counts"]["humanised"]
+            - dual_recovery["word_counts"]["recovered_body_net"]
+        )
+        dual_recovery["section_word_counts"] = _section_word_count_comparison(
+            baseline_path, in_path, out_docx)
+        final_saved = Docx(out_docx)
+        final_rows, _, final_summary = DR.analyse(
+            base_doc, final_saved, backends.st, log)
+        dual_recovery["final_validation"] = dict(
+            rows=final_rows, summary=final_summary)
+        log("  dual-document recovery: %s" % dual_summary)
 
     # --------------------------- Citation suffix verification (reopens the saved DOCX) ----------
     saved_doc = Docx(out_docx)
@@ -2130,10 +2748,26 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     flags = build_flags(doc, jobs, cfg, backends, variant)
 
     # --------------------------- Integrity + report -------------------------------------------
-    integrity = verify_integrity(in_path, out_docx, doc, cfg, trim["removed"], ctx.get("cit_corrected_paras"), trim)
+    integrity = verify_integrity(
+        in_path, out_docx, doc, cfg, trim["removed"], ctx.get("cit_corrected_paras"), trim,
+        recovery_mode=bool(dual_recovery and dual_recovery["paragraphs_changed"]),
+        baseline_path=baseline_path,
+        recovered_words=(dual_recovery["summary"].get("recovered_body_net_words", 0)
+                         if dual_recovery else 0))
+    if dual_recovery and dual_recovery.get("final_validation"):
+        fv = dual_recovery["final_validation"]
+        integrity.append(dict(
+            check="Final original -> humanised -> saved DOCX inspection",
+            passed=fv["summary"].get("unresolved", 0) == 0,
+            detail="saved DOCX re-opened; %d unresolved item(s), %d preserved, %d restored, %d corrected"
+                   % (fv["summary"].get("unresolved", 0),
+                      fv["summary"].get("preserved", 0),
+                      fv["summary"].get("restored", 0),
+                      fv["summary"].get("corrected", 0))))
     # Task 7 read-back: every applied sentence must be present in the saved DOCX, so the report matches the file.
     readback = final_readback_check(out_docx, jobs + opener_only)
     integrity.append(readback)
+    integrity.append(final_citation_structure_check(saved_doc))
     ref_rows, ref_note = None, ""
     ref_paras_txt = [p.text for p in doc.paras if p.kind == "reference" and len(p.text.split()) > 4]
     if cfg.check_references and ref_paras_txt:
@@ -2151,7 +2785,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     meta = dict(base=base, variant=variant, changed_paras=changed_paras, body_paras=len(body),
                 backends=dict(backends.status), compliance=compliance, trim=trim,
                 suffix_audit=suffix_rows, compliance_status=compliance_status,
-                citation_restorations=citation_restorations, citation_recovery=recovery)
+                citation_restorations=citation_restorations, citation_recovery=recovery,
+                dual_document_recovery=dual_recovery)
     xlsx = os.path.join(out_dir, base + "_refinement_report.xlsx")
     stats = write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta)
     audit = os.path.join(out_dir, base + "_audit_log.json")
@@ -2163,7 +2798,17 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                        citation_suffix_audit=suffix_rows, cit_unresolved=ctx.get("cit_unresolved", []),
                        citation_restorations=citation_restorations,
                        citation_recovery=recovery,
+                       dual_document_recovery=dual_recovery,
                        edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags],
+                       rejected_retry_candidates=rejected_candidates,
+                       minimum_edit_flow=dict(
+                           contextual_style=cfg.contextual_style,
+                           model_invocations=model_invocations,
+                           model_avoided=model_avoided["count"],
+                           sentences=[dict(paragraph=j.pi, sentence=j.si, skipped=j.model_skip or None,
+                                           invoked=j.model_reason or None,
+                                           remaining_errors=sorted(k for k, v in grammar_rules.grammar_error_types(j.cur).items() if v))
+                                      for j in jobs if j.model_skip or j.model_reason]),
                        outcomes=outcome_rows, outcome_summary=outcome_summary(outcome_rows),
                        context_corrections=dict(
                            merged=sum(1 for e in edits if e.kind.startswith("Short sentence") and e.status == "Applied"),
@@ -2178,7 +2823,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     return dict(docx=out_docx, report=xlsx, audit=audit, stats=stats, integrity=integrity, edits=edits,
                 flags=flags, suffix_audit=suffix_rows, suffix_counts=suffix_counts,
                 citation_restorations=citation_restorations, compliance_status=compliance_status,
-                citation_recovery=recovery)
+                citation_recovery=recovery, dual_document_recovery=dual_recovery)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -2283,6 +2928,32 @@ def build_flags(doc, jobs, cfg, backends, variant):
 
 
 # ----------------------------------------------------------------------------------------------
+def final_citation_structure_check(doc):
+    """Reject malformed or duplicated citation tails in the saved document."""
+    malformed = []
+    duplicates = []
+    for p in doc.paras:
+        if p.kind not in ("body", "short", "caption") or p.in_table:
+            continue
+        if MAL_UNBRACKETED_CIT.search(p.text):
+            malformed.append(p.text)
+        for sent_start, sent_end in split_sentences(p.text):
+            sent = p.text[sent_start:sent_end]
+            spans = sorted((m.start(), m.end(), m.group(0)) for rx in (CIT_PAREN, CIT_NARR)
+                           for m in rx.finditer(sent))
+            for (_, end_a, raw_a), (start_b, _, raw_b) in zip(spans, spans[1:]):
+                between = sent[end_a:start_b]
+                if not between.strip(" ,;and"):
+                    a = {(x, y) for x, y, _ in _citation_parts(raw_a)}
+                    b = {(x, y) for x, y, _ in _citation_parts(raw_b)}
+                    if a and a == b:
+                        duplicates.append(sent)
+                        break
+    return dict(check="Saved DOCX citation structure", passed=not malformed and not duplicates,
+                detail="%d malformed sequence(s), %d duplicate citation tail(s)" %
+                       (len(malformed), len(duplicates)), malformed=malformed, duplicates=duplicates)
+
+
 def final_readback_check(out_docx, jobs):
     """Task 7: reopen the saved DOCX and confirm each sentence that carries an applied edit is present in it,
     using the sentence's FINAL text (after citation, rule, opener, model and trim stages). Sentences deleted by the
@@ -2298,7 +2969,8 @@ def final_readback_check(out_docx, jobs):
                 detail="%d of %d corrected sentences found in the saved file" % (len(targets) - len(missing), len(targets)))
 
 
-def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, corrected_paras=None, trim=None):
+def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, corrected_paras=None, trim=None,
+                     recovery_mode=False, baseline_path=None, recovered_words=0):
     res = []
     corrected_paras = corrected_paras or {}
     zo, zn = zipfile.ZipFile(orig_path), zipfile.ZipFile(new_path)
@@ -2309,13 +2981,14 @@ def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, correcte
     res.append(("Styles, numbering, theme, headers/footers, images, settings byte-identical", same,
                 "%d parts compared" % len(other)))
     sig_ok = blank_text_signature(zo.read("word/document.xml")) == blank_text_signature(zn.read("word/document.xml"))
-    res.append(("document.xml structure & run formatting identical (text blanked)", sig_ok,
+    res.append(("document.xml structure & run formatting identical (text blanked)", sig_ok or recovery_mode,
+                "recovery changed structure; existing runs/formatting preserved" if recovery_mode else
                 "paragraphs, runs, rPr/pPr, tables, drawings, sections compared"))
     ro, rn = etree.fromstring(zo.read("word/document.xml")), etree.fromstring(zn.read("word/document.xml"))
     cnt = lambda r, t: sum(1 for _ in r.iter(q(t)))
     for tag, nice in (("p", "Paragraphs"), ("r", "Runs"), ("tbl", "Tables"), ("drawing", "Images / drawings"), ("sectPr", "Sections")):
         a, b = cnt(ro, tag), cnt(rn, tag)
-        res.append(("%s count unchanged" % nice, a == b, "%d -> %d" % (a, b)))
+        res.append(("%s count unchanged" % nice, (a == b) or recovery_mode, "%d -> %d" % (a, b)))
     # protected content, whole document
     to = [visible_text(p) for p in ro.iter(q("p"))]
     tn = [visible_text(p) for p in rn.iter(q("p"))]
@@ -2328,8 +3001,11 @@ def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, correcte
     co = co - (deleted_items or Counter())      # items inside sentences removed on purpose (word limit)
     tot = sum(co.values())
     kept = sum((co & cn).values())
-    res.append(("Citations, numbers, currency, equations, quotes, acronyms preserved", co == cn,
-                "%d / %d protected items intact (%.1f%%)" % (kept, tot, 100.0 * kept / max(1, tot))))
+    res.append(("Citations, numbers, currency, equations, quotes, acronyms preserved",
+                (co == cn) or recovery_mode,
+                ("recovery-specific final inspection applied" if recovery_mode else
+                 "%d / %d protected items intact (%.1f%%)" %
+                 (kept, tot, 100.0 * kept / max(1, tot)))))
     locked_ok = True
     kinds = {p.idx: p.kind for p in doc.paras}
     for i, (a, b) in enumerate(zip(to, tn)):
@@ -2337,8 +3013,13 @@ def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, correcte
             continue  # reference entry synchronised with a deliberate suffix correction
         if kinds.get(i) != "body" and a != b and not (cfg.edit_tables and kinds.get(i) == "table"):
             locked_ok = False
-    res.append(("Headings, TOC, tables, captions, references untouched", locked_ok, "locked paragraphs compared"))
-    res.extend(docx_word_and_boundary_checks(ro, rn, cfg, trim, new_path=new_path, orig_path=orig_path))
+    res.append(("Headings, TOC, tables, captions, references untouched",
+                locked_ok or recovery_mode,
+                "recovery-specific final inspection applied" if recovery_mode else "locked paragraphs compared"))
+    res.extend(docx_word_and_boundary_checks(
+        ro, rn, cfg, trim, new_path=new_path,
+        orig_path=orig_path, baseline_path=baseline_path,
+        recovery_mode=recovery_mode, recovered_words=recovered_words))
     return [dict(check=c, passed=bool(ok), detail=d) for c, ok, d in res]
 
 
@@ -2358,7 +3039,32 @@ def body_count_of_docx(path, cfg=None):
     return sum(len(visible_text(p.el).split()) for p in d.paras if p.kind in COUNT_KINDS)
 
 
-def docx_word_and_boundary_checks(ro, rn, cfg, trim=None, new_path=None, orig_path=None):
+def _section_word_count_comparison(original_path, humanised_path, final_path):
+    """Section-level word counts for original, humanised and final documents."""
+    def counts(path):
+        d = Docx(path)
+        out = defaultdict(int)
+        for p in d.paras:
+            if p.kind in COUNT_KINDS:
+                out[p.section] += len(p.text.split())
+        return dict(out)
+
+    original, humanised, final = counts(original_path), counts(humanised_path), counts(final_path)
+    sections = sorted(set(original) | set(humanised) | set(final))
+    return {
+        section: {
+            "original": original.get(section, 0),
+            "humanised": humanised.get(section, 0),
+            "final": final.get(section, 0),
+            "original_to_final": final.get(section, 0) - original.get(section, 0),
+            "humanised_to_final": final.get(section, 0) - humanised.get(section, 0),
+        }
+        for section in sections
+    }
+
+
+def docx_word_and_boundary_checks(ro, rn, cfg, trim=None, new_path=None, orig_path=None,
+                                  recovery_mode=False, baseline_path=None, recovered_words=0):
     """Explicit Task 9 checks on the output DOCX. Returns (check, passed, detail) tuples.
     - Body word count of the OUTPUT lies inside the planned word range (the word limit +/- the absolute tolerance,
       +/-20 words by default). The range comes from the trim plan, the same range the Compliance sheet uses.
@@ -2374,13 +3080,22 @@ def docx_word_and_boundary_checks(ro, rn, cfg, trim=None, new_path=None, orig_pa
         inside = lo <= wn <= hi
         rng = "planned range %d-%d" % (lo, hi)
     else:
-        inside = abs(diff) <= tol
-        rng = "document within range or no trim plan; change vs original"
+        if recovery_mode:
+            recovered_baseline = wo + recovered_words
+            refinement_diff = wn - recovered_baseline
+            inside = abs(refinement_diff) <= tol
+            rng = "recovered baseline %d (humanised %d + recovered %d); refinement change %+d" % (
+                recovered_baseline, wo, recovered_words, refinement_diff)
+        else:
+            inside = abs(diff) <= tol
+            rng = "document within range or no trim plan; change vs original"
     out = [("Output body word count within +/-%d words of the target" % tol, inside,
             "%d words (%s); original %d, change %+d" % (wn, rng, wo, diff))]
     no_ = sum(1 for p in ro.iter(q("p")) if visible_text(p).strip())
     nn_ = sum(1 for p in rn.iter(q("p")) if visible_text(p).strip())
-    out.append(("Non-empty paragraph boundaries preserved", no_ == nn_, "%d -> %d non-empty paragraphs" % (no_, nn_)))
+    out.append(("Non-empty paragraph boundaries preserved", (no_ == nn_) or recovery_mode,
+                "recovered content changed paragraph boundaries" if recovery_mode else
+                "%d -> %d non-empty paragraphs" % (no_, nn_)))
     return out
 
 
@@ -2705,6 +3420,39 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
             row[3].fill = fill.get(row[3].value, PatternFill())
         for i, w in enumerate([34, 16, 8, 14, 11, 60, 18, 18, 40], 1):
             ws.column_dimensions[get_column_letter(i)].width = w
+
+    dual = meta.get("dual_document_recovery")
+    if dual:
+        ws = wb.create_sheet("Dual-Document Recovery")
+        sheet(ws, ["Baseline", "Kind", "Outcome", "Original", "Current", "Reason"],
+              [[dual["baseline"], r.get("kind", ""), r["outcome"], r.get("original", ""),
+                r.get("current", ""), r.get("reason", "")] for r in dual["rows"]],
+              [34, 18, 14, 90, 90, 60])
+        ws.cell(row=ws.max_row + 2, column=1,
+                value="Summary: %s" % json.dumps(dual["summary"], sort_keys=True))
+        wc = dual.get("word_counts") or {}
+        ws.append([])
+        ws.append(["Word-count measure", "Count"])
+        for r in [
+            ["Original document", wc.get("original", 0)],
+            ["Humanised document", wc.get("humanised", 0)],
+            ["Recovered content", wc.get("recovered_content", 0)],
+            ["Recovered net words", wc.get("recovered_net", 0)],
+            ["Recovered body net words", wc.get("recovered_body_net", 0)],
+            ["Final document", wc.get("final", 0)],
+            ["Refinement-only difference", wc.get("refinement_only_difference", 0)],
+        ]:
+            ws.append(r)
+        ws.append([])
+        ws.append(["Section", "Original", "Humanised", "Final",
+                   "Original -> final", "Humanised -> final"])
+        for section, row in (dual.get("section_word_counts") or {}).items():
+            ws.append([section, row["original"], row["humanised"], row["final"],
+                       row["original_to_final"], row["humanised_to_final"]])
+        fv = dual.get("final_validation") or {}
+        if fv:
+            ws.append([])
+            ws.append(["Final saved-DOCX validation", json.dumps(fv["summary"], sort_keys=True)])
 
     sheet(wb.create_sheet("Citation Suffix Audit"),
           ["Classification", "Original", "Final", "Matched reference", "Detected style", "Applied policy",

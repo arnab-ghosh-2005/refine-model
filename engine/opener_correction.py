@@ -343,7 +343,7 @@ def _attempt_ladder(sentence, prior_sentences):
 # Mandatory vague / conversational openers. Each rule only rearranges words already in the sentence.
 # ---------------------------------------------------------------------------------------------
 _TOGETHER_RX = re.compile(r"^together\s*,?\s+(?P<subj>(?:these|those|this|the|both|all)\b[\s\S]+)$", re.I)
-_THERE_ARE_HOWEVER_RX = re.compile(r"^there\s+(?P<verb>is|are)\s*,\s*(?P<adv>however|nevertheless|nonetheless)\s*,\s*"
+_THERE_ARE_HOWEVER_RX = re.compile(r"^there\s+(?P<verb>is|are)\s*,?\s*(?P<adv>however|nevertheless|nonetheless)\s*,?\s*"
                                    r"(?P<rest>[\s\S]+)$", re.I)
 _LOOKING_AT_RX = re.compile(r"^looking\s+at\s+(?P<obj>[^,]+?)\s*,\s*(?P<rest>[\s\S]+)$", re.I)
 
@@ -368,9 +368,20 @@ def _mandatory_openers(sentence):
             out.append({"attempt": 1, "candidate": _cap(m.group("rest").strip()),
                         "reason": "redundant 'Looking at' opener removed; object already in main clause"})
     m = _THERE_ARE_HOWEVER_RX.match(s)
-    if m:
-        # "There are, however, limitations." -> "However, there are limitations." Same words, reordered.
-        out.append({"attempt": 1, "candidate": "%s, there %s %s" % (
-            _cap(m.group("adv")), m.group("verb").lower(), m.group("rest")),
-            "reason": "'There are, however,' reordered to a direct contrast opener"})
+    if m and not _is_however_comma_form(s):
+        # "There are however several limitations." (no comma after "however") is a grammar error: it is
+        # repaired to "There are, however, several limitations." - the comma form the author uses correctly.
+        # The earlier reorder to "However, there are..." is NOT applied: it contradicted correct writing.
+        out.append({"attempt": 1, "candidate": "%s, %s, %s" % (
+            "There " + m.group("verb").lower(), m.group("adv").lower(), m.group("rest")),
+            "reason": "'There are however' missing comma; repaired to 'There are, however,'"})
     return out
+
+
+_THERE_ARE_HOWEVER_NO_COMMA_RX = re.compile(r"^there\s+(?:is|are)\s+(?:however|nevertheless|nonetheless)\s+(?!,)\S",
+                                            re.I)
+
+
+def _is_however_comma_form(s):
+    """True when the sentence already has the correct comma form (or no 'however' opener at all)."""
+    return not _THERE_ARE_HOWEVER_NO_COMMA_RX.match(s)

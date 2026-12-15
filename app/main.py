@@ -31,7 +31,7 @@ state = {}
 
 # Options a client may set. Model names and runtime switches stay server-side.
 ALLOWED_OPTIONS = {
-    "english", "intensity", "rewrite_tone", "use_languagetool", "use_nli",
+    "english", "intensity", "rewrite_tone", "use_languagetool", "use_nli", "contextual_style", "short_expand",
     "sim_threshold_model", "sim_threshold_rule", "nli_threshold", "max_word_change_ratio",
     "max_length_change", "substantial_ratio", "min_body_words", "edit_tables", "glossary",
     "long_sentence_words", "word_limit", "word_tolerance", "word_tolerance_words", "trim_to_limit", "word_count_offset",

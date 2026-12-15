@@ -16,11 +16,13 @@ If the sentence model is unavailable, no restoration happens at all.
 import re
 from collections import Counter
 
-from .refine_engine import (Edit, citation_restore_text, parse_text_citations, split_sentences,
+from .refine_engine import (CIT_NARR, CIT_PAREN, Edit, citation_restore_text,
+                            meaning_signature, parse_text_citations, split_sentences,
                             write_paragraph_text)
 
 SIM_MATCH = 0.55    # below this no humanised sentence is taken to carry the baseline claim
 SIM_RESTORE = 0.80  # at or above this the matched claim is treated as consistent
+SIM_MARGIN = 0.03   # best minus second-best sentence similarity; smaller gaps are ambiguous placements
 OUTCOMES = ("preserved", "misplaced", "corrected", "restored", "unresolved")
 
 
@@ -34,7 +36,16 @@ def _count_all(sents):
 
 
 def _body_paras(doc):
-    return [p for p in doc.paras if p.kind in ("body", "short", "caption") and not p.in_table]
+    # Figure/source captions are recovered separately as protected content, not as in-text citations.
+    return [p for p in doc.paras if p.kind in ("body", "short") and not p.in_table]
+
+
+def _claim_text(text):
+    """Remove citation tokens, leaving the claim used for semantic alignment."""
+    text = CIT_NARR.sub("", text)
+    text = CIT_PAREN.sub("", text)
+    text = re.sub(r"^\s*(?:and|&)\s+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _sentences(doc):
@@ -72,6 +83,11 @@ def analyse(base, cur, st, log=print):
     enc_b = st.encode([t for *_, t in base_sents], convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
     enc_c = st.encode([c[4] for c in cur_sents], convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
     sims = np.asarray(enc_b) @ np.asarray(enc_c).T
+    claim_b = st.encode([_claim_text(t) for *_, t in base_sents],
+                        convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
+    claim_c = st.encode([_claim_text(c[4]) for c in cur_sents],
+                        convert_to_numpy=True, normalize_embeddings=True, batch_size=64)
+    claim_sims = np.asarray(claim_b) @ np.asarray(claim_c).T
     claimed = set()       # (para, sent, author, year) already planned for restoration
     cur_total = _count_all(cur_sents)
     base_total = _count_all(base_sents_full)
@@ -79,18 +95,29 @@ def analyse(base, cur, st, log=print):
     for bi, (pi, si, t) in enumerate(base_sents):
         j = int(np.argmax(sims[bi]))
         sim = float(sims[bi, j])
+        claim_sim = float(claim_sims[bi, j])
         cpi, csi, _, _, ctext = cur_sents[j]
+        # Runner-up check: if another humanised sentence is nearly as close, the target is ambiguous.
+        order = np.argsort(sims[bi])[::-1]
+        second_sim = float(sims[bi, order[1]]) if len(order) > 1 else -1.0
+        ambiguous_target = (sim - second_sim) < SIM_MARGIN
         here = Counter((a, y) for a, y, _ in parse_text_citations(ctext))
         for a, y, raw in parse_text_citations(t):
             row = dict(para=pi, sent=si, author=a, year=y, raw=raw, sim=round(sim, 3),
+                       claim_sim=round(claim_sim, 3),
                        matched_para=cpi, matched_sent=csi)
             if here[(a, y)] > 0:
                 here[(a, y)] -= 1
                 row.update(outcome="preserved", reason="present in the matched humanised sentence")
             elif sim < SIM_MATCH:
                 row.update(outcome="unresolved", reason="no humanised sentence carries this claim")
-            elif sim < SIM_RESTORE:
+            elif ambiguous_target:
+                row.update(outcome="unresolved",
+                           reason="ambiguous placement: best and second-best sentences are too close; not restored")
+            elif claim_sim < SIM_RESTORE:
                 row.update(outcome="unresolved", reason="uncertain claim match; not restored")
+            elif meaning_signature(_claim_text(t)) != meaning_signature(_claim_text(ctext)):
+                row.update(outcome="unresolved", reason="claim polarity/qualifier differs; not restored")
             elif cur_total[(a, y)] >= base_total[(a, y)]:
                 # the document still has as many copies as the baseline, so this one moved rather than vanished
                 row.update(outcome="misplaced", reason="citation sits in a different humanised sentence; not moved")
@@ -110,15 +137,17 @@ def analyse(base, cur, st, log=print):
                 else:
                     claimed.add((cpi, csi, a, y))
                     repairs.setdefault(key, {"restore": [], "correct": []})["restore"].append((a, y, raw))
-                    row.update(outcome="restored", reason="claim matched (similarity %.2f); citation absent" % sim)
+                    row.update(outcome="restored", reason="claim matched (similarity %.2f, claim %.2f); citation absent"
+                               % (sim, claim_sim))
             results.append(row)
     return results, repairs, len(base_sents)
 
 
 def _rewrite_sentence(text, restore, correct):
     for wrong_y, a, y, raw in correct:
-        # Replace only the wrong year inside the citation for this author, never a bare number.
-        pat = re.compile(r"(\b%s\b[^()\[\]]{0,40}?)\b%s([a-z]?)\b" % (re.escape(a), re.escape(wrong_y)))
+        # Replace only the wrong year inside the citation for this author, never a bare number. The author key
+        # is matched case-insensitively (keys are stored lowercase); the year must match exactly.
+        pat = re.compile(r"(\b%s\b[^()\[\]]{0,40}?)\b%s([a-z]?)\b" % (re.escape(a), re.escape(wrong_y)), re.I)
         text, n = pat.subn(lambda m: m.group(1) + y + m.group(2), text, count=1)
         if n == 0:
             raise ValueError("could not locate %s %s in sentence" % (a, wrong_y))
@@ -126,9 +155,24 @@ def _rewrite_sentence(text, restore, correct):
         base = text.rstrip()
         ending = base[-1:] if base[-1:] in ".!?" else ""
         prefix = base[:-1].rstrip() if ending else base
-        forms = [citation_restore_text(raw, a, y) for a, y, raw in restore]
-        text = "%s %s%s" % (prefix, " ".join(forms), ending)
+        # Minimum edit: the humanised wording is kept verbatim. Recovered citations are
+        # rendered parenthetically and grouped into one bracket before the final
+        # punctuation, so a narrative form ("ICO (2023)") never dangles after a predicate.
+        forms = [_parenthetical_inner(citation_restore_text(raw, a, y), a, y) for a, y, raw in restore]
+        text = "%s (%s)%s" % (prefix, "; ".join(forms), ending)
     return text
+
+
+def _parenthetical_inner(form, author, year):
+    """'ICO (2023)' / '(ICO, 2023)' -> 'ICO, 2023' (author text and year kept exactly)."""
+    form = form.strip()
+    m = re.fullmatch(r"\((.+)\)", form)
+    if m:
+        return m.group(1).strip()
+    m = re.fullmatch(r"(.+?)\s*\(((?:19|20)\d{2}[a-z]?)\)", form)
+    if m:
+        return "%s, %s" % (m.group(1).strip(), m.group(2))
+    return "%s, %s" % (author.title(), year)
 
 
 def apply(base, cur, repairs, new_id, log=print):

@@ -326,3 +326,83 @@ class YearSuffixTests(unittest.TestCase):
         refs = [(0, "Vimal, R. (2026). Only paper. J.")]
         plan = E.build_suffix_plan(["(Vimal, 2026a)"], refs)
         self.assertFalse(plan[("Vimal", "2026")]["remove"])
+
+
+class MalformedAndDuplicateCitationTests(unittest.TestCase):
+    def test_unbracketed_multi_citation_is_bracketed_without_duplication(self):
+        text = "Reflective Questions of Experience, Interpretation and Action are connected to this paper by Rolfe et al., 2025; UWA, 2026 (Rolfe et al., 2025) (UWA, 2026)."
+        out, changes, unresolved = E.correct_citations(text, [], "Harvard")
+        self.assertEqual(out, "Reflective Questions of Experience, Interpretation and Action are connected to this paper by Rolfe et al. (2025) and UWA (2026).")
+        self.assertTrue(changes)
+        self.assertEqual(unresolved, [])
+
+    def test_saved_docx_has_no_malformed_or_duplicate_citation_tail(self):
+        d = tempfile.mkdtemp()
+        src = os.path.join(d, "in.docx")
+        self.assertTrue(os.path.isdir(d))
+        doc = Document()
+        doc.add_heading("1. Introduction", 1)
+        doc.add_paragraph("Reflective Questions are connected by Rolfe et al., 2025; UWA, 2026 (Rolfe et al., 2025) (UWA, 2026).")
+        doc.save(src)
+        cfg = E.Config(check_references=False, min_citations=0, min_verified_sources=0, use_languagetool=False,
+                       use_model_rewrite=False)
+        result = E.refine_file(src, tempfile.mkdtemp(), cfg, StubBackend(), log=lambda *a: None)
+        saved = Document(result["docx"])
+        body = " ".join(p.text for p in saved.paragraphs)
+        self.assertNotIn("2025; UWA", body)
+        self.assertNotIn("(Rolfe et al., 2025) (UWA, 2026)", body)
+        structure = [i for i in result["integrity"] if i["check"] == "Saved DOCX citation structure"]
+        self.assertEqual(len(structure), 1)
+        self.assertTrue(structure[0]["passed"], structure[0])
+
+    def test_same_identity_repeated_for_different_sentences_is_preserved(self):
+        text = "Rolfe et al. (2025) describe reflection. Rolfe et al. (2025) define the action cycle."
+        out, changes, _ = E.correct_citations(text, [], "Harvard")
+        self.assertEqual(out, text)
+        self.assertEqual(changes, [])
+
+    def test_ambiguous_duplicate_context_is_not_merged_across_claims(self):
+        text = "The first claim (Smith, 2020) is narrow, while the second claim (Smith, 2020) is separate."
+        out, _, _ = E.correct_citations(text, [], "Harvard")
+        self.assertEqual(out, text)
+
+
+class NarrativeAuthorIdentityTests(unittest.TestCase):
+    def test_complete_ordered_two_author_groups_are_restored(self):
+        refs = [
+            "Armstrong, C. and Taylor, D. (2023). Employee voice. Journal A.",
+            "Alvesson, M. and Sveningsson, S. (2025). Cultural change. Journal B.",
+        ]
+        text = ("Armstrong and Taylor emphasize employee voice while Alvesson & Sveningsson focus on "
+                "challenges of maintaining cultural change (Armstrong, 2023) (Alvesson, 2025).")
+        out, changes, unresolved = E.correct_citations(text, refs, "Harvard")
+        self.assertEqual(out, "Armstrong and Taylor (2023) emphasize employee voice while Alvesson and Sveningsson (2025) focus on challenges of maintaining cultural change.")
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(unresolved, [])
+
+    def test_missing_coauthor_is_not_invented(self):
+        refs = ["Armstrong, C. (2023). Employee voice. Journal A."]
+        text = "Armstrong and Taylor emphasize employee voice (Armstrong, 2023)."
+        out, changes, unresolved = E.correct_citations(text, refs, "Harvard")
+        self.assertEqual(out, text)
+        self.assertEqual(changes, [])
+        self.assertEqual(len(unresolved), 1)
+
+    def test_same_year_duplicate_reference_is_ambiguous(self):
+        refs = [
+            "Armstrong, C. and Taylor, D. (2023). First. Journal A.",
+            "Armstrong, C. and Taylor, D. (2023). Second. Journal B.",
+        ]
+        text = "Armstrong and Taylor emphasize employee voice (Armstrong, 2023)."
+        out, changes, unresolved = E.correct_citations(text, refs, "Harvard")
+        self.assertEqual(out, text)
+        self.assertEqual(changes, [])
+        self.assertEqual(len(unresolved), 1)
+
+    def test_single_author_and_etal_are_preserved(self):
+        refs = ["Smith, J. (2020). Single study. Journal A.", "Jones, K. et al. (2021). Group study. Journal B."]
+        text = "Smith (2020) reports this. Jones et al. (2021) report that."
+        out, changes, unresolved = E.correct_citations(text, refs, "Harvard")
+        self.assertEqual(out, text)
+        self.assertEqual(changes, [])
+        self.assertEqual(unresolved, [])

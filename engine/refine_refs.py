@@ -12,6 +12,7 @@ import difflib
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -92,29 +93,45 @@ def _query(url_params, email):
     return (_get("%s?%s" % (API, url_params), email).get("message") or {}).get("items") or []
 
 
-def _candidates(ref, cfg_email, min_year, exclude_doi):
-    q = urllib.parse.quote(ref["title"][:200])
-    items = _query("query.bibliographic=%s&rows=8&filter=from-pub-date:%d&select=%s" % (q, min_year, FIELDS), cfg_email)
-    out = []
-    for it in items:
-        d = (it.get("DOI") or "").lower()
-        if not d or d == (exclude_doi or "").lower() or not _title(it):
-            continue
-        out.append(dict(title=_title(it), authors=", ".join(_authors(it)[:3]), year=_year(it), doi=d))
-        if len(out) == 3:
-            break
-    return out
+def source_type(text):
+    """Classify a bibliography entry from its own text (no lookup). Used so that absence from Crossref is read
+    according to the kind of source: Crossref indexes journal articles well, but not most annual reports,
+    accounting standards, government publications or web pages."""
+    t = " ".join((text or "").split())
+    low = t.lower()
+    if re.search(r"\b(?:AASB|IFRS|IAS|ASC|AASB\s*\d+|IFRS\s*\d+|Accounting Standard)\b", t):
+        return "accounting standard"
+    if re.search(r"\b(?:annual report|annual financial report|sustainability report|investor presentation|"
+                 r"half[- ]year report|interim report|prospectus|corporate report)\b", low):
+        return "corporate report"
+    if re.search(r"\b(?:department|ministry|bureau|commission|government|parliament|office of|statistics|"
+                 r"australian bureau|gov\.au|gov\.uk)\b", low):
+        return "government"
+    if re.search(r"(?:https?://|www\.)(?!(?:dx\.)?doi\.org/)|\baccessed\b|\bretrieved\b", low) and not DOI_RX.search(t):
+        return "website"
+    if re.search(r"\b(?:journal|vol\.|volume|doi|proceedings|conference)\b", low) or re.search(r"\d+\s*\(\d+\)", t):
+        return "journal"
+    if re.search(r"\b(?:edition|ed\.|publisher|press|isbn)\b", low):
+        return "book"
+    return "other"
 
 
-def check_references(ref_texts, email="", max_age=10, log=print, suggest=True):
-    """Return (rows, note). rows[i] = dict(text,status,matched_title,doi,score,year,old,suggestions)."""
+# Statuses for a source whose type Crossref is not expected to index. Absence here is not evidence against it.
+_NOT_EXPECTED_ON_CROSSREF = {"accounting standard", "corporate report", "government", "website", "book"}
+
+
+def check_references(ref_texts, email="", max_age=None, log=print):
+    """Return (rows, note). rows[i] = dict(text,status,matched_title,doi,score,year,old,suggestions,source_type).
+    max_age=None means no age requirement was supplied: the age flag is not set."""
     now = datetime.date.today().year
-    min_year = now - max_age
+    min_year = (now - max_age) if max_age is not None else None
     rows, fails = [], 0
     for i, text in enumerate(ref_texts, 1):
         ref = parse_ref(text)
+        stype = source_type(ref["text"])
         row = dict(n=i, text=ref["text"], status="Not found", matched_title="", doi="", score=0.0, year=ref["year"],
-                   old=bool(ref["year"] and ref["year"] < min_year), suggestions=[])
+                   old=bool(ref["year"] and min_year is not None and ref["year"] < min_year), suggestions=[],
+                   source_type=stype)
         try:
             best, best_s = None, (0.0, False, False)
             if ref["doi"]:
@@ -124,8 +141,11 @@ def check_references(ref_texts, email="", max_age=10, log=print, suggest=True):
                         s = score_item(ref, it)
                         best, best_s = it, s
                         row["status"] = "Verified (DOI)" if s[0] >= 0.6 else "DOI exists but title differs"
-                except Exception:
-                    row["status"] = "DOI not found"
+                except urllib.error.HTTPError as he:
+                    if he.code == 404:
+                        row["status"] = "DOI not found"
+                    else:  # server or rate-limit trouble: the lookup did not happen
+                        raise
             if row["status"] in ("Not found", "DOI not found"):
                 items = _query("query.bibliographic=%s&rows=5&select=%s" % (urllib.parse.quote(ref["text"][:300]), FIELDS), email)
                 for it in items:
@@ -139,12 +159,19 @@ def check_references(ref_texts, email="", max_age=10, log=print, suggest=True):
                     row["status"] = "Probable - check manually"
             if best is not None and row["status"] != "Not found" and row["status"] != "DOI not found":
                 row.update(matched_title=_title(best), doi=(best.get("DOI") or "").lower(), score=round(best_s[0], 2))
-            verified = row["status"].startswith("Verified")
-            if suggest and not verified:
-                row["suggestions"] = _candidates(ref, email, min_year, row["doi"])
+            # A source type Crossref is not expected to index: absence is "not indexed", not "not found".
+            if row["status"] in ("Not found", "DOI not found") and stype in _NOT_EXPECTED_ON_CROSSREF:
+                row["status"] = "Not indexed on Crossref (%s): verify manually" % stype
+            elif row["status"] == "Not found" and stype == "journal":
+                row["status"] = "Not found on Crossref: verify manually"
+            elif row["status"] == "DOI not found" and stype == "journal":
+                row["status"] = "DOI not found: verify manually"
+            # Title-only replacement suggestions are not offered: a title search returns unrelated works
+            # (for example gas-market or programming guides for an annual report). The author must find a source.
+            row["suggestions"] = []
             fails = 0
-        except Exception as e:  # network trouble
-            row["status"] = "Lookup failed (%s)" % str(e)[:50]
+        except Exception as e:  # network or HTTP trouble: a lookup that did not happen, not evidence of anything
+            row["status"] = "Lookup unavailable (%s)" % str(e)[:50]
             fails += 1
             if fails >= 3 and i <= 3:
                 return rows + [row], "Crossref could not be reached (%s). Reference check skipped." % str(e)[:80]

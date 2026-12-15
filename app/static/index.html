@@ -62,6 +62,13 @@
           </select>
         </div>
         <div>
+          <label for="contextual">Contextual style improvement</label>
+          <select id="contextual">
+            <option value="false" selected>Off (grammar and clear errors only)</option>
+            <option value="true">On (also clarify awkward or weak wording)</option>
+          </select>
+        </div>
+        <div>
           <label for="tone">Writing tone</label>
           <select id="tone">
             <option value="academic" selected>Academic</option>
@@ -121,6 +128,7 @@ go.addEventListener("click", async () => {
       english: $("english").value,
       intensity: $("intensity").value,
       rewrite_tone: $("tone").value,
+      contextual_style: $("contextual").value === "true",
       word_limit: parseInt($("wordLimit").value, 10) || 3000,
       check_references: $("refs").value === "true",
     };

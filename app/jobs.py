@@ -141,7 +141,16 @@ class Worker:
                 "report": os.path.relpath(res["report"], self.store.dir(jid)),
                 "audit": os.path.relpath(res["audit"], self.store.dir(jid)),
             }
-            job.update(status="done", finished_at=_now())
+            # Fail closed: a run with any failed integrity check is not released as refined.
+            # Its files and diagnostics are kept for investigation, but the job is not "done",
+            # so the download endpoints refuse to serve the document.
+            failed_checks = [i["check"] for i in res["integrity"] if not i.get("passed")]
+            if failed_checks:
+                job.update(status="failed", finished_at=_now(),
+                           error="release blocked: %d integrity check(s) failed: %s"
+                                 % (len(failed_checks), "; ".join(failed_checks))[:500])
+            else:
+                job.update(status="done", finished_at=_now())
         except Exception as e:
             job.update(status="failed", error=str(e)[:500], finished_at=_now())
         self.store.save(job)

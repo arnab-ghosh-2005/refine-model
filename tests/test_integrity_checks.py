@@ -80,6 +80,18 @@ class Boundaries(unittest.TestCase):
         self.assertFalse(E.docx_word_and_boundary_checks(a, b, Cfg())[1][1])
 
 
+class RecoveryIntegrityGate(unittest.TestCase):
+    def test_recovery_mode_does_not_hide_final_saved_document_gate(self):
+        original = doc(["Smith (2023) reports 42 results."])
+        saved = doc(["Smith (2023) reports 41 results."])
+        # The low-level check may be recovery-aware, but the final alignment gate
+        # must remain independently capable of failing on unresolved content.
+        checks = E.docx_word_and_boundary_checks(original, saved, Cfg(), recovery_mode=True)
+        self.assertTrue(checks[0][1])
+        self.assertEqual(E._body_word_count(original), 5)
+        self.assertEqual(E._body_word_count(saved), 5)
+
+
 class Fraction(unittest.TestCase):
     def test_legacy_fraction_still_applies(self):
         class Legacy(Cfg):

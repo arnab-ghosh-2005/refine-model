@@ -43,7 +43,7 @@ SURVEY = ("According to Alwhaibi (2023), national survey results from the United
           "and anxiety significantly reduced physical functioning among older adults.")
 
 
-def run(body, mapping=None, refs=REFS, headings=None, intensity="strong",
+def run(body, mapping=None, refs=REFS, headings=None, intensity="strong", contextual_style=False,
         use_model_rewrite=False, backends=None):
     tmp = tempfile.mkdtemp()
     src = os.path.join(tmp, "in.docx")
@@ -57,7 +57,7 @@ def run(body, mapping=None, refs=REFS, headings=None, intensity="strong",
     d.save(src)
     cfg = E.Config(check_references=False, min_citations=0, min_verified_sources=0,
                    use_languagetool=False, use_model_rewrite=use_model_rewrite,
-                   intensity=intensity, citation_policy="STANDARD")
+                   intensity=intensity, citation_policy="STANDARD", contextual_style=contextual_style)
     r = E.refine_file(src, tempfile.mkdtemp(), cfg, backends or MockModel(mapping),
                       log=lambda *a: None)
     doc = Document(r["docx"])
@@ -71,8 +71,9 @@ def applied_text(r):
 class StructuralAndSemanticPreservation(unittest.TestCase):
 
     def test_medium_without_languagetool_sends_sentences_for_academic_rewrite(self):
-        sentence = ("The results show that access to reliable public transport improves employment "
-                    "opportunities for residents in rural communities.")
+        # Flagged by the contextual detector ("kind of" is informal) with no deterministic fix, so
+        # contextual_style must send it to the model. Clean sentences are not sent (minimum-edit tests).
+        sentence = "The approach is kind of a big deal for the field of rural transport policy in several regions."
 
         class RecordingModel(MockModel):
             def __init__(self):
@@ -84,7 +85,7 @@ class StructuralAndSemanticPreservation(unittest.TestCase):
                 return list(sents)
 
         model = RecordingModel()
-        run([sentence], intensity="medium", use_model_rewrite=True, backends=model)
+        run([sentence], intensity="medium", use_model_rewrite=True, backends=model, contextual_style=True)
 
         self.assertTrue(any(sentence in sents for sents, _ in model.calls))
         self.assertTrue(any("natural academic tone" in prompt for _, prompt in model.calls))

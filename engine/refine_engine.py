@@ -36,11 +36,15 @@ try:  # package import (uvicorn: engine.refine_engine) or flat import (tests wit
     from . import short_sentence
     from . import citation_placement
     from . import grammar_rules
+    from . import tense_check
+    from . import form_rules
 except ImportError:
     import opener_correction  # deterministic, no model
     import short_sentence  # deterministic, no model
     import citation_placement  # deterministic, no model
     import grammar_rules  # deterministic, no model
+    import tense_check  # deterministic, no model
+    import form_rules  # deterministic, no model
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -110,6 +114,14 @@ MAL_UNBRACKETED_CIT = re.compile(
     r"(?<![\w(])(?P<first>\b[A-Z][\w'’\-]+(?:\s+et\s+al\.?)?|\b[A-Z][\w'’\-]+\s+(?:and|&)\s+[A-Z][\w'’\-]+)"
     r"\s*,\s*(?P<year>(?:19|20)\d{2}[a-z]?)"
     r"(?P<more>(?:\s*;\s*[A-Z][\w'’\-]+(?:\s+et\s+al\.?)?\s*,\s*(?:19|20)\d{2}[a-z]?)+)")
+# Bare single author-year with no comma or brackets: "He is a good boy Arnab 2026."
+# Deliberately narrow: a capitalised surname (or "X et al."/"X and Y") followed directly by a 4-digit
+# year, not preceded by a currency sign, not a month, not a fiscal label (FY2025), and not inside brackets.
+_MONTH_WORD = r"(?!(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\b)"
+_ORG_SUFFIX_RX = r"(?:Limited|Ltd|Inc|Corporation|Corp|Group|plc|Company|Bank|Authority|Department|Commission|Council|Ministry|Agency|Office|Board|Trust|Association)"
+MAL_BARE_CIT = re.compile(
+    r"(?<![\w(,$£€.])(?P<author>" + _MONTH_WORD + r"(?:[A-Z][\w'’\-]+(?:\s+[A-Z][\w'’\-]+)*\s+" + _ORG_SUFFIX_RX + r"|[A-Z][\w'’\-]+(?:\s+et\s+al\.?|\s+(?:and|&)\s+[A-Z][\w'’\-]+)?))"
+    r"\s+(?P<year>(?:19|20)\d{2}[a-z]?)(?![\w%]|\s*(?:million|billion|thousand|%|per|percent))")
 CIT_NUM = re.compile(r"\[\d+(?:\s*[,–-]\s*\d+)*\]")
 NUM = r"[$£€]?\s?\d[\d,]*(?:\.\d+)?%?"
 EQUATION = re.compile(r"%s(?:\s*[×÷+\-−*/=≈<>≤≥]\s*%s)+" % (NUM, NUM))
@@ -128,6 +140,7 @@ STRENGTH_WORDS = {
     "may", "might", "could", "would", "should", "must", "can", "will", "shall", "likely", "unlikely",
     "probably", "possibly", "perhaps", "certainly", "significantly", "substantially", "approximately",
     "roughly", "nearly", "almost", "barely", "less", "more", "fewer", "greater", "lower", "higher",
+    "also", "even", "still", "yet", "already", "too", "alone", "merely",
     "increase", "decrease", "increases", "decreases", "increased", "decreased", "reduce", "reduces",
     "reduced", "raise", "raises", "raised", "exceeds", "exceed", "below", "above", "before", "after",
     "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
@@ -282,7 +295,27 @@ def _noninitial_caps(text):
 def _inserted_mid_caps(orig, cand):
     """True when the candidate has a mid-sentence capital that the original does not have (counted as a
     multiset, so a sentence-initial "Consequently" in the original does not excuse a mid-sentence one)."""
-    return Counter(_noninitial_caps(cand)) - Counter(_noninitial_caps(orig)) != Counter()
+    added = Counter(_noninitial_caps(cand)) - Counter(_noninitial_caps(orig))
+    if not added:
+        return False
+    # Narrow exception: a capitalised word that is already a proper name in the ORIGINAL sentence (for example a
+    # company named in its own citation) may be promoted to subject position, e.g. "Wesfarmers Limited proposed ...".
+    # Any capital the original does not contain at all still fails the gate.
+    # Only the original sentence's capitals count, so a capital from an unrelated sentence cannot excuse this one.
+    orig_words = {w for w in re.findall(r"\b[A-Z][\w'’-]+\b", orig) if not _sentence_initial_only(orig, w)}
+    return any(w not in orig_words for w in added.elements())
+
+
+def _sentence_initial_only(text, word):
+    """True when every occurrence of `word` in `text` is at the start of a sentence (not a proper name mid-sentence)."""
+    occ = list(re.finditer(r"(?<![\w'’-])" + re.escape(word) + r"(?![\w'’-])", text))
+    if not occ:
+        return False
+    for m in occ:
+        before = text[:m.start()].rstrip()
+        if before and before[-1] not in ".!?:;\"'":
+            return False
+    return True
 
 
 _TENSE_PAIRS = {
@@ -318,6 +351,48 @@ def _weakened_clause_break(orig, cand):
             continue
         pat = r"\b%s\b([^;:.!?]*?),([^;:.!?]*?)\b%s\b" % (re.escape(left[0]), re.escape(right[0]))
         if re.search(pat, cand, re.I):
+            return True
+    return False
+
+
+def _article_count(text):
+    """Number of standalone English articles (a, an, the). Used so the gate can reject a rewrite that
+    deletes one; a<->an swaps leave the count unchanged."""
+    return len(re.findall(r"\b(?:a|an|the)\b", text, re.I))
+
+
+def _only_serial_comma_added(orig, cand):
+    """True when cand differs from orig only by a comma inserted before a final 'and'/'or' (serial comma)."""
+    if orig == cand:
+        return False
+    stripped = re.sub(r",(\s+(?:and|or)\b)", r"\1", cand)
+    return stripped == orig and cand.count(",") == orig.count(",") + 1
+
+
+def _article_removed_before_kept_noun(orig, cand):
+    """True when an article that stood directly before a phrase is gone, while that phrase survives intact.
+
+    Example that is rejected: "... , a $4 million impairment and ..." -> "... , $4 million impairment and ...".
+    The article's following phrase (the next four words) is still present verbatim in the candidate, but
+    nothing precedes it any more. A phrase whose article was deleted together with the phrase itself
+    ("the fact that the archive was large" -> "because") is not flagged, because its window no longer
+    appears in the candidate. a<->an swaps keep the article and pass."""
+    def windows(text):
+        out = []
+        for m in re.finditer(r"\b(a|an|the)\s+(?=\S)", text, re.I):
+            rest = text[m.end():]
+            words = [w.rstrip(".,;:!?)") for w in re.findall(r"\S+", rest)[:4]]
+            words = [w for w in words if w]
+            if len(words) >= 2:
+                out.append((m.group(1).lower(), " ".join(words).lower()))
+        return out
+
+    cand_norm = re.sub(r"\s+", " ", cand).lower()
+    for art, phrase in windows(orig):
+        if phrase not in cand_norm:
+            continue
+        # The phrase survives. Is it still introduced by an article in the candidate?
+        if not re.search(r"\b(?:a|an|the)\s+%s" % re.escape(phrase), cand_norm):
             return True
     return False
 
@@ -369,12 +444,42 @@ def cheap_gate(orig, cand, glossary=(), structural=False):
         return False, "citation moved into the middle of a sentence"
     if repeated_citation_in_sentence(cand) and not repeated_citation_in_sentence(orig):
         return False, "same citation repeated within one sentence"
+    # Citation identity across every rewrite stage: a rewrite may not change an author-year pair (the citation
+    # inventory keys on author + base year, ignoring year suffixes), add a new one, or leave brackets nested/unbalanced.
+    if not bracket_structure_ok(cand) and bracket_structure_ok(orig):
+        return False, "citation brackets nested or unbalanced"
+    if orig.strip() != cand.strip() and not _citation_identity_kept(orig, cand):
+        return False, "citation author or year changed by rewrite"
+    # Article removal: a rewrite may not delete an article in front of a word it keeps ("a $4 million
+    # impairment" -> "$4 million impairment"). Deleting an article with its whole removed phrase, and a<->an
+    # swaps, are not affected.
+    if _article_removed_before_kept_noun(orig, cand):
+        return False, "article removed before a kept noun (grammar or meaning change)"
+    # Style-only edit: the sole change is a serial comma inserted before the final "and"/"or" of a list.
+    # Not a grammar correction; reject so unchanged-looking paragraphs are not altered for style alone.
+    if _only_serial_comma_added(orig, cand):
+        return False, "serial comma inserted only (style, not a correction)"
     # Grammatical validation: a candidate may not add a detectable grammatical error (article, repeated word,
     # spacing or punctuation fault, subject-verb disagreement). Semantic similarity cannot override this.
     regress = grammar_rules.grammar_regressions(orig, cand)
     if regress:
         return False, "grammar worse: " + ", ".join(regress)
     return True, ""
+
+
+def _citation_identity_kept(orig, cand):
+    """True when the candidate keeps every author-year identity of the original, and adds none that is new.
+
+    Compared by author surname (first token, lowercased) and base year, ignoring year suffixes. The 'et al.'
+    and 'and'/'&' forms of one author group share a first surname, so a permitted shortening is not a change.
+    A rewrite that swaps in a different surname or year, or drops one, is rejected."""
+    def ids(t):
+        out = set()
+        for author, year, _ in parse_text_citations(t):
+            first = re.split(r"\s+|,", (author or "").strip())[0].lower()
+            out.add((first, str(year)[:4]))
+        return out
+    return ids(cand) == ids(orig)
 
 
 def _cit_spans(text):
@@ -626,6 +731,7 @@ def rule_grammar(s, cfg, ctx):
         return []
     out = []
     out.extend(grammar_rules.subject_verb_agreement(s))
+    out.extend(form_rules.adjective_for_adverb(s))
     out.extend(grammar_rules.however_punctuation(s))
     out.extend(grammar_rules.decimal_join(s))
     out.extend(grammar_rules.article_correction(s))
@@ -882,6 +988,8 @@ class Backends:
     def __init__(self, cfg, log=print):
         self.cfg, self.log = cfg, log
         self.st = self.nli = self.rw = self.tok = self.lt = None
+        self.semantic_pipeline = None
+        self.semantic_provider = None
         self.status = {}
         self.device = "cpu"
 
@@ -920,6 +1028,49 @@ class Backends:
                 self.status["grammar / clarity model"] = "OK  (%s on %s)" % (cfg.rewrite_model, self.device)
             except Exception as e:
                 self.status["grammar / clarity model"] = "OFF (%s)" % str(e)[:80]
+        try:
+            try:
+                from . import semantic_recovery as SR
+            except ImportError:
+                import semantic_recovery as SR
+            fallback = SR.HeuristicFallbackProvider()
+            live_enabled = os.getenv(
+                "SEMANTIC_LIVE_API_ENABLED",
+                os.getenv("SEMANTIC_LIVE_ENABLED", "false"),
+            ).strip().lower() in ("1", "true", "yes", "on")
+            provider = fallback
+            if live_enabled and os.getenv(
+                    "SEMANTIC_DETECTION_PROVIDER", "anthropic").strip().lower() == "anthropic":
+                try:
+                    from .anthropic_semantic import AnthropicSemanticProvider
+                except ImportError:
+                    from anthropic_semantic import AnthropicSemanticProvider
+                provider = AnthropicSemanticProvider(
+                    max_retries=int(os.getenv("ANTHROPIC_MAX_RETRIES", "5")),
+                    batch_size=int(os.getenv("SEMANTIC_BATCH_SIZE", "8")),
+                )
+                try:
+                    available = provider.verify_model_availability()
+                    self.status["semantic guidance"] = (
+                        "OK (Anthropic %s)" % provider.model
+                        if available else "OFF (configured Haiku model unavailable)"
+                    )
+                except Exception as e:
+                    self.status["semantic guidance"] = (
+                        "LOCAL FALLBACK (Anthropic auth/API unavailable: %s)" % str(e)[:80])
+            else:
+                self.status["semantic guidance"] = "LOCAL HEURISTIC (live API disabled)"
+            self.semantic_provider = provider
+            self.semantic_pipeline = SR.SemanticRecoveryPipeline(
+                provider=provider,
+                local_rewriter=SR.LocalFlanRewriter(self),
+                validator=SR.SemanticValidator(self),
+                fallback_provider=fallback,
+                max_rewrites=int(os.getenv("SEMANTIC_MAX_REWRITES", "2")),
+                log=self.log,
+            )
+        except Exception as e:
+            self.status["semantic guidance"] = "OFF (%s)" % str(e)[:80]
         return self
 
     # --- similarity -------------------------------------------------------------------------
@@ -1093,6 +1244,32 @@ def parse_text_citations(text):
     return out
 
 
+def _inside_brackets(text, pos):
+    """True when `pos` lies inside an open parenthesis (depth > 0 counted from the start of the text)."""
+    depth = 0
+    for ch in text[:pos]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+    return depth > 0
+
+
+def bracket_structure_ok(text):
+    """Parentheses must balance and must not nest. A grouped citation is written as one bracket, never inside another."""
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            if depth > 1:
+                return False
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 def repair_malformed_citations(text, style="Harvard"):
     """Repair an unbracketed multi-citation without changing its identities."""
     changes = []
@@ -1100,6 +1277,9 @@ def repair_malformed_citations(text, style="Harvard"):
 
     def replace(m):
         raw = m.group(0)
+        # Never rewrite a citation that is already inside a bracket: that produced "(Provost and (Fawcett, ...))".
+        if _inside_brackets(text, m.start()):
+            return raw
         parts = _citation_parts(raw)
         if len(parts) < 2:
             return raw
@@ -1114,12 +1294,16 @@ def repair_malformed_citations(text, style="Harvard"):
             new = joiner.join("%s (%s)" % (a, y) for a, y in zip(labels, years))
         else:
             new = "(" + "; ".join("%s, %s" % (a, y) for a, y in zip(labels, years)) + ")"
+        candidate = text[:m.start()] + new + text[m.end():]
+        if not bracket_structure_ok(candidate):
+            return raw
         changes.append(dict(original=raw, revised=new, category="Malformed citation corrected",
                             reason="unbracketed author-year citations normalized without changing source identities",
                             reference=""))
         return new
 
     return MAL_UNBRACKETED_CIT.sub(replace, text), changes
+
 
 
 def deduplicate_citations(text):
@@ -1187,6 +1371,11 @@ def restore_missing_intext_citations(doc, expected, source_meta, cfg, edits, new
             continue
         wanted, raw_forms = expected[p.idx]
         present, _ = citation_inventory(p.text)
+        # A bare "Name Year" form already in the paragraph is the citation, not a loss. Do not
+        # append a second bracketed copy of it.
+        for (a, y) in list(wanted):
+            if (a, y) not in present and re.search(r"\b%s\s+%s\b" % (re.escape(a.capitalize()), y), p.text):
+                present[(a, y)] += 1
         missing = wanted - present
         if not missing:
             continue
@@ -1509,11 +1698,58 @@ def _ref_confirms_authors(names, year, ref_texts):
     return None
 
 
-def correct_citations(text, ref_texts=(), style="Harvard"):
+def _bare_citation_evidence(author, year, ref_texts, original_texts):
+    """True only if the bibliography or the original document shows this author-year citation.
+
+    A bare "Name 2026" in prose is ambiguous (it may be a person and a year, not a citation),
+    so it is bracketed only when independent evidence exists."""
+    a = author.split(" et al")[0].split(" and ")[0].split(" & ")[0].strip().lower()
+    for ref in ref_texts or ():
+        if not re.search(r"\b%s\b" % year, ref):
+            continue
+        m = re.match(r"\s*([A-Z][\w'’\-]+)", ref)
+        if m and m.group(1).lower() == a:
+            return True
+    for orig in original_texts or ():
+        if re.search(r"\(\s*%s\s*,\s*%s\s*\)" % (re.escape(author.split(" et al")[0].split(" and ")[0]), year), orig):
+            return True
+    return False
+
+
+def repair_bare_citations(text, ref_texts=(), original_texts=(), style="Harvard"):
+    """Bracket a bare author-year citation ("Arnab 2026") only when evidence confirms it.
+
+    Returns (text, changes, unresolved). Unconfirmed bare forms are reported, never guessed."""
+    changes, unresolved = [], []
+
+    def replace(m):
+        raw = m.group(0)
+        author, year = m.group("author"), m.group("year")
+        if not _bare_citation_evidence(author, year, ref_texts, original_texts):
+            unresolved.append(dict(original=raw, reason="bare author-year form with no reference or original-document evidence; not changed"))
+            return raw
+        new = "(%s, %s)" % (author, year)
+        changes.append(dict(original=raw, revised=new, category="Malformed citation corrected",
+                            reason="unbracketed author-year citation bracketed; reference or original evidence confirms it",
+                            reference=""))
+        return new
+
+    return MAL_BARE_CIT.sub(replace, text), changes, unresolved
+
+
+def correct_citations(text, ref_texts=(), style="Harvard", original_texts=(), shorten_three_authors=False):
     """Repair malformed author-year parentheticals. Returns (new_text, changes, unresolved).
-    Only the parenthetical forms matched above are rewritten; all other text is returned unchanged."""
+    Only the parenthetical forms matched above are rewritten; all other text is returned unchanged.
+    Three-or-more-author lists ("Gordon, Moakler and Zettelmeyer") are abbreviated to "et al." only when
+    shorten_three_authors=True. The house style is auto-detected, not user-selected, so by default the
+    author names are preserved."""
     joiner = " & " if style.startswith("APA") else " and "
     changes, unresolved = [], []
+
+    # Bare "Name Year" forms are bracketed only with evidence (reference list or original document).
+    text, bare_changes, bare_unresolved = repair_bare_citations(text, ref_texts, original_texts, style)
+    changes.extend(bare_changes)
+    unresolved.extend(bare_unresolved)
 
     # Repair complete narrative author groups before malformed-parenthetical rules.
     # The helper is all-or-nothing and bibliography-backed, so ordinary prose and
@@ -1578,8 +1814,9 @@ def correct_citations(text, ref_texts=(), style="Harvard"):
 
     out = MAL_NESTED_ETAL.sub(etal, text)
     out = MAL_NESTED_PAIR.sub(pair, out)
-    out = MAL_3PLUS_PAREN.sub(three_paren, out)
-    out = MAL_3PLUS_NARR.sub(three_narr, out)
+    if shorten_three_authors:
+        out = MAL_3PLUS_PAREN.sub(three_paren, out)
+        out = MAL_3PLUS_NARR.sub(three_narr, out)
     out = MAL_DUP_YEAR.sub(dup, out)
     out, removed = deduplicate_citations(out)
     if removed:
@@ -1910,9 +2147,16 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     cit_style = detect_citation_style([p.text for p in body])
     corrected_paras = {}
     orig_body = {p.idx: p.text for p in body}
+    # Original-document evidence for bare citations: the pre-humanisation text, when supplied.
+    baseline_texts = []
+    if baseline_path:
+        try:
+            baseline_texts = [p.text for p in Docx(baseline_path).paras]
+        except Exception:
+            baseline_texts = []
     # 0a. structural repairs (nested years, duplicate years, 3+ authors)
     for p in body:
-        new_txt, changes, unresolved = correct_citations(p.text, ref_texts, cit_style)
+        new_txt, changes, unresolved = correct_citations(p.text, ref_texts, cit_style, original_texts=baseline_texts)
         for u in unresolved:
             ctx.setdefault("cit_unresolved", []).append(dict(para=p.idx, **u))
         if new_txt != p.text:
@@ -2663,6 +2907,56 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
         except ImportError:
             import dual_document_recovery as DR
         cur_doc = Docx(out_docx)
+        semantic_recovery_report = None
+        if getattr(backends, "semantic_pipeline", None) is not None:
+            try:
+                try:
+                    from . import semantic_recovery as SR
+                except ImportError:
+                    import semantic_recovery as SR
+                semantic_rows, semantic_repairs, semantic_metrics = SR.recover_document(
+                    base_doc, cur_doc, backends.semantic_pipeline)
+                semantic_edits, semantic_changed = DR.apply(
+                    base_doc, cur_doc, semantic_repairs, new_id, log)
+                if semantic_changed:
+                    edits.extend(semantic_edits)
+                    cur_doc.paras = []
+                    cur_doc._classify()
+                    semantic_xml = etree.tostring(
+                        cur_doc.root, xml_declaration=True,
+                        encoding="UTF-8", standalone=True)
+                    with zipfile.ZipFile(out_docx, "w") as zout:
+                        for zi in cur_doc.zin.infolist():
+                            data = (
+                                semantic_xml if zi.filename == "word/document.xml"
+                                else cur_doc.zin.read(zi.filename)
+                            )
+                            zout.writestr(zi, data)
+                    cur_doc = Docx(out_docx)
+                provider = getattr(backends, "semantic_provider", None)
+                semantic_recovery_report = dict(
+                    rows=semantic_rows,
+                    metrics=semantic_metrics,
+                    paragraphs_changed=semantic_changed,
+                    provider_model=getattr(provider, "model", None),
+                    provider_usage=dict(getattr(provider, "usage", {}))
+                    if hasattr(provider, "usage") else None,
+                )
+            except Exception as e:
+                semantic_recovery_report = dict(
+                    rows=[],
+                    metrics=dict(
+                        provider_fallbacks=1,
+                        minimal_edit_successes=0,
+                        local_rewrites=0,
+                        structured_local_rewrites=0,
+                        local_successes=0,
+                        source_fallbacks=0,
+                        unresolved=0,
+                    ),
+                    error="semantic recovery unavailable: %s" % str(e)[:120],
+                    paragraphs_changed=0,
+                )
         dual_rows, dual_repairs, dual_summary = DR.analyse(base_doc, cur_doc, backends.st, log)
         dual_edits, dual_changed = DR.apply(base_doc, cur_doc, dual_repairs, new_id, log)
         if dual_changed:
@@ -2678,6 +2972,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
         dual_recovery = dict(rows=dual_rows, summary=dual_summary,
                              paragraphs_changed=dual_changed,
                              baseline=os.path.basename(baseline_path))
+        dual_recovery["semantic_recovery"] = semantic_recovery_report
         dual_recovery["word_counts"] = dict(
             original=body_count_of_docx(baseline_path),
             humanised=body_count_of_docx(in_path),
@@ -2697,7 +2992,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
         final_rows, _, final_summary = DR.analyse(
             base_doc, final_saved, backends.st, log)
         dual_recovery["final_validation"] = dict(
-            rows=final_rows, summary=final_summary)
+            rows=final_rows, summary=final_summary,
+            validation=DR.validate(base_doc, final_saved, final_rows))
         log("  dual-document recovery: %s" % dual_summary)
 
     # --------------------------- Citation suffix verification (reopens the saved DOCX) ----------
@@ -2896,6 +3192,9 @@ def build_flags(doc, jobs, cfg, backends, variant):
                 add(pi, "Claim without citation", "Medium", j.orig, "Add a source or soften the claim.")
             if len(j.orig.split()) > cfg.long_sentence_words + 5 and j.final == j.orig:
                 add(pi, "Very long sentence", "Low", j.orig, "Consider splitting into two sentences.")
+            for pw, prw in tense_check.tense_conflicts(j.orig):
+                add(pi, "Possible tense inconsistency", "Medium", j.orig,
+                    "Past '%s' and present '%s' in one sentence. Check the intended tense; not changed automatically." % (pw, prw))
             for w, msg in j.lt_open:
                 add(pi, "Possible language issue", "Low", "%s  (%s)" % (j.orig, msg), "Review manually.")
         starts = [re.match(r"\W*(\w+)", j.orig).group(1).lower() for j in js if re.match(r"\W*(\w+)", j.orig)]
@@ -3066,16 +3365,18 @@ def _section_word_count_comparison(original_path, humanised_path, final_path):
 def docx_word_and_boundary_checks(ro, rn, cfg, trim=None, new_path=None, orig_path=None,
                                   recovery_mode=False, baseline_path=None, recovered_words=0):
     """Explicit Task 9 checks on the output DOCX. Returns (check, passed, detail) tuples.
-    - Body word count of the OUTPUT lies inside the planned word range (the word limit +/- the absolute tolerance,
-      +/-20 words by default). The range comes from the trim plan, the same range the Compliance sheet uses.
-      The change against the original is reported as information only: the trim is a deliberate reduction.
+    - When trimming is enabled and needed, the output lies inside the planned word range (the word limit +/- the
+      absolute tolerance, +/-20 words by default). Otherwise, the output stays within that tolerance of the input.
+      The change against the original is reported as information only when trimming is active.
     - Paragraph boundaries are preserved: the number of non-empty paragraphs does not change.
     """
     tol = _tolerance_words(cfg)
     wo = body_count_of_docx(orig_path) if orig_path else _body_word_count(ro)
     wn = body_count_of_docx(new_path) if new_path else _body_word_count(rn)
     diff = wn - wo
-    if trim and trim.get("lower") is not None and trim.get("upper") is not None and trim.get("before", 0) > trim["upper"]:
+    if (getattr(cfg, "trim_to_limit", False) and trim
+            and trim.get("lower") is not None and trim.get("upper") is not None
+            and trim.get("before", 0) > trim["upper"]):
         lo, hi = trim["lower"], trim["upper"]
         inside = lo <= wn <= hi
         rng = "planned range %d-%d" % (lo, hi)
@@ -3133,9 +3434,20 @@ def correction_outcomes(edits):
         else:
             outcome = e.status or "Other"
         retry = 1 if "(retry" in e.kind or "(retry" in (e.label or "") else 0
+        # Three distinct states. 'applied' only means the edit was written. 'automated_checks_passed' means the edit was
+        # applied AND the automated grammar re-check of the corrected sentence still shows no detectable error
+        # that the original had fixed-in-place. 'human_verified' is never set automatically: it stays blank until a
+        # reviewer records a decision outside this pipeline.
+        verification = ""
+        if e.status == "Applied" and e.kind.startswith("Grammar"):
+            remaining = (sum(grammar_rules.grammar_error_types(e.sentence_after or "").values())
+                         + grammar_rules.residual_agreement_errors(e.sentence_after or ""))
+            verification = "automated_checks_passed" if remaining == 0 else "applied_errors_remain"
+        elif e.status == "Applied":
+            verification = "applied"
         rows.append(dict(id=e.id, category=category(e.kind), outcome=outcome, section=e.section, para=e.para,
                          original=e.sentence_before, corrected=e.sentence_after, reason=e.reason or "",
-                         retry=retry))
+                         retry=retry, verification=verification, human_verified=""))
     return rows
 
 
@@ -3290,10 +3602,11 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
     # Outcomes (Task 8): every edit with category, final outcome, retry flag and the reason.
     out_rows = correction_outcomes(edits)
     sheet(wb.create_sheet("Outcomes"), ["ID", "Section", "Paragraph #", "Category", "Outcome", "Retry",
-                                        "Original sentence", "Corrected sentence", "Reason"],
-          [[r["id"], r["section"], r["para"], r["category"], r["outcome"], r["retry"], r["original"],
-            r["corrected"], r["reason"]] for r in out_rows],
-          [6, 28, 9, 22, 16, 8, 60, 60, 40])
+                                        "Verification (automated)", "Human verified", "Original sentence",
+                                        "Corrected sentence", "Reason"],
+          [[r["id"], r["section"], r["para"], r["category"], r["outcome"], r["retry"], r["verification"],
+            r["human_verified"], r["original"], r["corrected"], r["reason"]] for r in out_rows],
+          [6, 28, 9, 22, 16, 8, 22, 14, 60, 60, 40])
 
     # Changes ----------------------------------------------------------------------------------
     rows = []
@@ -3424,10 +3737,13 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
     dual = meta.get("dual_document_recovery")
     if dual:
         ws = wb.create_sheet("Dual-Document Recovery")
-        sheet(ws, ["Baseline", "Kind", "Outcome", "Original", "Current", "Reason"],
-              [[dual["baseline"], r.get("kind", ""), r["outcome"], r.get("original", ""),
-                r.get("current", ""), r.get("reason", "")] for r in dual["rows"]],
-              [34, 18, 14, 90, 90, 60])
+        sheet(ws, ["Baseline", "Section", "Kind", "Outcome", "Issue type",
+                   "Confidence", "Original", "Current", "Evidence", "Reason"],
+              [[dual["baseline"], r.get("section", ""), r.get("kind", ""), r["outcome"],
+                r.get("issue_type", ""), r.get("confidence", ""), r.get("original", ""),
+                r.get("current", ""), r.get("evidence", ""), r.get("reason", "")]
+               for r in dual["rows"]],
+              [34, 28, 18, 14, 30, 12, 90, 90, 60, 60])
         ws.cell(row=ws.max_row + 2, column=1,
                 value="Summary: %s" % json.dumps(dual["summary"], sort_keys=True))
         wc = dual.get("word_counts") or {}
@@ -3452,7 +3768,34 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         fv = dual.get("final_validation") or {}
         if fv:
             ws.append([])
-            ws.append(["Final saved-DOCX validation", json.dumps(fv["summary"], sort_keys=True)])
+            ws.append(["Final saved-DOCX validation",
+                       json.dumps(fv.get("validation", fv["summary"]), sort_keys=True)])
+        semantic = dual.get("semantic_recovery") or {}
+        if semantic:
+            ws.append([])
+            ws.append(["Semantic recovery metrics",
+                       json.dumps(semantic.get("metrics", {}), sort_keys=True)])
+            ws.append(["Semantic recovery provider model",
+                       semantic.get("provider_model") or ""])
+            ws.append(["Semantic recovery token usage",
+                       json.dumps(semantic.get("provider_usage") or {}, sort_keys=True)])
+            ws.append(["Semantic recovery error", semantic.get("error", "")])
+            ws.append(["Semantic recovery paragraphs changed",
+                       semantic.get("paragraphs_changed", 0)])
+            ws.append([])
+            ws.append(["Semantic row", "Issue", "Outcome", "Method", "Candidate", "Fallback",
+                       "Evidence", "Reason"])
+            for row in semantic.get("rows", []):
+                ws.append([
+                    row.get("original", ""),
+                    row.get("issue_type", ""),
+                    row.get("outcome", ""),
+                    row.get("method", ""),
+                    row.get("candidate", ""),
+                    row.get("fallback", ""),
+                    row.get("evidence", ""),
+                    row.get("reason", ""),
+                ])
 
     sheet(wb.create_sheet("Citation Suffix Audit"),
           ["Classification", "Original", "Final", "Matched reference", "Detected style", "Applied policy",

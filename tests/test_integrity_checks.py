@@ -19,6 +19,11 @@ class Cfg:
     word_tolerance_words = 20
     word_tolerance = None
     word_limit = 1000
+    trim_to_limit = False
+
+
+class TrimCfg(Cfg):
+    trim_to_limit = True
 
 
 class Tolerance(unittest.TestCase):
@@ -46,26 +51,33 @@ class Tolerance(unittest.TestCase):
 
 class TrimRange(unittest.TestCase):
     """With a trim plan, the output body count is checked against the planned range (the Task 9 target)."""
+    def test_disabled_trim_preserves_uploaded_document_above_assignment_limit(self):
+        a = doc(["w " * 1100])
+        b = doc(["w " * 1100])
+        res = E.docx_word_and_boundary_checks(a, b, Cfg(),
+                                              {"lower": 980, "upper": 1020, "before": 1100})
+        self.assertTrue(res[0][1], res[0][2])
+
     def test_output_inside_planned_range_passes(self):
         a = doc(["w " * 100])                                  # original 100 words
         b = doc(["w " * 90])                                   # output 90 words, planned 80-120
-        res = E.docx_word_and_boundary_checks(a, b, Cfg(), {"lower": 80, "upper": 120})
+        res = E.docx_word_and_boundary_checks(a, b, TrimCfg(), {"lower": 80, "upper": 120})
         self.assertTrue(res[0][1], res[0][2])
 
     def test_output_outside_planned_range_fails(self):
         a = doc(["w " * 100])
         b = doc(["w " * 90])                                   # planned 95-105, trimming active: 90 is outside
-        self.assertFalse(E.docx_word_and_boundary_checks(a, b, Cfg(), {"lower": 95, "upper": 105, "before": 110})[0][1])
+        self.assertFalse(E.docx_word_and_boundary_checks(a, b, TrimCfg(), {"lower": 95, "upper": 105, "before": 110})[0][1])
 
     def test_large_intentional_trim_inside_range_passes(self):
         a = doc(["w " * 4719])
         b = doc(["w " * 3000])                                 # trimmed into the planned 2980-3020 range
-        self.assertTrue(E.docx_word_and_boundary_checks(a, b, Cfg(), {"lower": 2980, "upper": 3020, "before": 4719})[0][1])
+        self.assertTrue(E.docx_word_and_boundary_checks(a, b, TrimCfg(), {"lower": 2980, "upper": 3020, "before": 4719})[0][1])
 
     def test_output_still_above_range_fails(self):
         a = doc(["w " * 4719])
         b = doc(["w " * 4089])                                 # trim incomplete: still 1069 words above the range
-        self.assertFalse(E.docx_word_and_boundary_checks(a, b, Cfg(), {"lower": 2980, "upper": 3020, "before": 4719})[0][1])
+        self.assertFalse(E.docx_word_and_boundary_checks(a, b, TrimCfg(), {"lower": 2980, "upper": 3020, "before": 4719})[0][1])
 
 
 class Boundaries(unittest.TestCase):

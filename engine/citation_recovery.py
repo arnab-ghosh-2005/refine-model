@@ -16,7 +16,7 @@ If the sentence model is unavailable, no restoration happens at all.
 import re
 from collections import Counter
 
-from .refine_engine import (CIT_NARR, CIT_PAREN, Edit, citation_restore_text,
+from .refine_engine import (CIT_NARR, CIT_PAREN, MAL_BARE_CIT, Edit, citation_restore_text,
                             meaning_signature, parse_text_citations, split_sentences,
                             write_paragraph_text)
 
@@ -152,15 +152,46 @@ def _rewrite_sentence(text, restore, correct):
         if n == 0:
             raise ValueError("could not locate %s %s in sentence" % (a, wrong_y))
     if restore:
-        base = text.rstrip()
-        ending = base[-1:] if base[-1:] in ".!?" else ""
-        prefix = base[:-1].rstrip() if ending else base
-        # Minimum edit: the humanised wording is kept verbatim. Recovered citations are
-        # rendered parenthetically and grouped into one bracket before the final
-        # punctuation, so a narrative form ("ICO (2023)") never dangles after a predicate.
-        forms = [_parenthetical_inner(citation_restore_text(raw, a, y), a, y) for a, y, raw in restore]
-        text = "%s (%s)%s" % (prefix, "; ".join(forms), ending)
+        pending = []
+        for a, y, raw in restore:
+            narrative = raw.strip()
+            if CIT_NARR.fullmatch(narrative):
+                replaced = _replace_bare_narrative(text, narrative, a, y)
+                if replaced is not None:
+                    text = replaced
+                    continue
+            pending.append(_parenthetical_inner(citation_restore_text(raw, a, y), a, y))
+        if pending:
+            base = text.rstrip()
+            ending = base[-1:] if base[-1:] in ".!?" else ""
+            prefix = base[:-1].rstrip() if ending else base
+            # Minimum edit: the humanised wording is kept verbatim. Recovered citations are
+            # rendered parenthetically and grouped into one bracket before the final
+            # punctuation, so a narrative form ("ICO (2023)") never dangles after a predicate.
+            text = "%s (%s)%s" % (prefix, "; ".join(pending), ending)
     return text
+
+
+def _replace_bare_narrative(text, narrative, author, year):
+    """Replace a bare author-year form (e.g. 'Ravid 2023') with its full narrative citation.
+
+    Only applied when the restored baseline citation is already narrative and the sentence
+    carries the matching unparenthesised author-year token; otherwise None is returned and
+    the caller appends the citation parenthetically.
+    """
+    m = CIT_NARR.fullmatch(narrative)
+    if not m:
+        return None
+    for bare in MAL_BARE_CIT.finditer(text):
+        b_author = bare.group("author").strip().lower()
+        b_year = bare.group("year").strip().lower()
+        if b_year != str(year).lower():
+            continue
+        a = str(author).strip().lower()
+        if not (b_author == a or a.startswith(b_author) or b_author.startswith(a)):
+            continue
+        return text[:bare.start()] + narrative + text[bare.end():]
+    return None
 
 
 def _parenthetical_inner(form, author, year):

@@ -34,9 +34,20 @@ class JobStore:
         d = self.dir(job["id"])
         os.makedirs(d, exist_ok=True)
         tmp = os.path.join(d, "job.json.tmp")
-        with _lock, open(tmp, "w", encoding="utf-8") as f:
-            json.dump(job, f, indent=1, default=str)
-        os.replace(tmp, os.path.join(d, "job.json"))
+        dest = os.path.join(d, "job.json")
+        # Keep the replace inside the same lock that get() reads under: on Windows os.replace
+        # raises PermissionError while another handle (e.g. an API poll) has job.json open.
+        with _lock:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(job, f, indent=1, default=str)
+            for attempt in range(20):
+                try:
+                    os.replace(tmp, dest)
+                    break
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.01)
 
     def get(self, job_id):
         if not job_id or not all(c in "0123456789abcdef-" for c in job_id):
@@ -44,7 +55,8 @@ class JobStore:
         p = os.path.join(self.dir(job_id), "job.json")
         if not os.path.exists(p):
             return None
-        with open(p, encoding="utf-8") as f:
+        # Read under the same lock that save() holds while writing, so a poll never sees a half-written file.
+        with _lock, open(p, encoding="utf-8") as f:
             return json.load(f)
 
     def new_job_id(self):
@@ -131,6 +143,10 @@ class Worker:
                 baseline_path = os.path.join(self.store.dir(jid), "baseline.docx")
             res = refine_file(in_path, out_dir, cfg, self.backends, log, baseline_path=baseline_path)
             job["stats"] = dict(res["stats"])
+            dual_rec = res.get("dual_document_recovery")
+            if dual_rec and dual_rec.get("semantic_recovery"):
+                job["semantic_recovery"] = dual_rec["semantic_recovery"]
+                job["stats"]["semantic_recovery"] = dual_rec["semantic_recovery"].get("metrics", {})
             audit_rec = res.get("citation_recovery")
             if audit_rec:
                 job["stats"]["citation_recovery"] = audit_rec.get("summary")
@@ -167,6 +183,7 @@ def new_job(job_id, options, filename):
         "finished_at": None,
         "error": None,
         "stats": None,
+        "semantic_recovery": None,
         "integrity": None,
         "files": None,
         "log": [],

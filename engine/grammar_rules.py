@@ -55,6 +55,24 @@ def _match_case(src, dst):
     return dst[:1].upper() + dst[1:] if src[:1].isupper() else dst
 
 
+_DISTRIB_RX = re.compile(
+    r"\b(?:Each|each|Every|every|Neither|neither|Either|either)(?:\s+one)?\s+of\s+(?:the|these|those|our|their)\s+"
+    r"(?:[A-Za-z][A-Za-z\-]*\s+)?(?P<noun>[A-Za-z][A-Za-z\-]*s)\s+(?P<verb>were|are)\b")
+
+
+_DISTRIB_PREFIX_RX = re.compile(r"\b(?:Each|each|Every|every|Neither|neither|Either|either)(?:\s+one)?\s+of\s+$")
+
+
+_PREP_BEFORE_NOUN_RX = re.compile(
+    r"\b(?:of|within|in|for|to|from|with|by|on|at|across|among|between|under|over|about|into|through)\s+$", re.I)
+
+
+def _noun_is_prepositional_object(s, det_start):
+    """True when the 'det + noun' phrase is the object of a preposition ('within the organization are...'),
+    so the noun is not the grammatical subject and the verb after it must agree with a different head."""
+    return bool(_PREP_BEFORE_NOUN_RX.search(s[:det_start]))
+
+
 def subject_verb_agreement(s):
     """Correct a verb that disagrees with a directly preceding subject noun.
 
@@ -67,6 +85,14 @@ def subject_verb_agreement(s):
     for m in _SUBJ_RX.finditer(s):
         noun = m.group("noun").lower()
         verb = m.group("verb").lower()
+        # "Every one of the participants was" -- the distributive subject is singular;
+        # the noun after "of the" is not the subject, so leave it to _DISTRIB_RX.
+        if _DISTRIB_PREFIX_RX.search(s[:m.start("det")]):
+            continue
+        # "...within the organization are" / "...of the research are": the noun is a prepositional object,
+        # so it is not the subject. The verb belongs to a head that this rule cannot identify; leave it.
+        if _noun_is_prepositional_object(s, m.start("det")):
+            continue
         if noun in SINGULAR_SUBJECT_NOUNS and verb in PLURAL_FORMS:
             target = VERB_SINGULAR_PLURAL[verb]
             out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
@@ -82,6 +108,48 @@ def subject_verb_agreement(s):
             target = VERB_SINGULAR_PLURAL[verb]
             out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
                         "Subject-verb agreement (compound subject)"))
+    # "Each/Every/Neither/Either of the <noun> were": the distributive subject is singular.
+    # Only the 'were'/'was' and 'are'/'is' pair is changed, and only when the verb directly follows the noun phrase.
+    for m in _DISTRIB_RX.finditer(s):
+        verb = m.group("verb").lower()
+        if verb in ("were", "are"):
+            target = VERB_SINGULAR_PLURAL[verb]
+            out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
+                        "Subject-verb agreement (distributive subject: each/every/neither/either of)"))
+    out.extend(compound_plural_subject(s))
+    return out
+
+
+# Compound subject with a plural noun phrase, no determiner: "Skills gaps and resource constraints is examples".
+# Both conjuncts must be plural nouns (in PLURAL_SUBJECT_NOUNS or ending in -s and in the closed list below),
+# the verb must follow directly, and it must be a singular form. Changes only the verb.
+_COMPOUND_PLURAL_RX = re.compile(
+    r"(?<![A-Za-z\-])(?P<a>(?:[A-Za-z][A-Za-z\-]*\s+)?[A-Za-z][A-Za-z\-]*s)\s+and\s+"
+    r"(?P<b>(?:[A-Za-z][A-Za-z\-]*\s+)?[A-Za-z][A-Za-z\-]*s)\s+"
+    r"(?P<verb>is|was|has|shows|presents|indicates|reduces)\b")
+_COMPOUND_PLURAL_NOUNS = {"gaps", "constraints", "resources", "barriers", "costs", "benefits", "risks", "limits",
+                          "limitations", "findings", "results", "outcomes", "effects", "challenges", "factors",
+                          "methods", "measures", "tools", "systems", "studies", "policies", "services",
+                          "skills", "needs", "views", "concerns", "issues", "problems", "data", "methods"}
+_COMPOUND_PLURAL_VERB = {"is": "are", "was": "were", "has": "have", "shows": "show", "presents": "present",
+                         "indicates": "indicate", "reduces": "reduce"}
+
+
+def _last_word(phrase):
+    return phrase.split()[-1].lower()
+
+
+def compound_plural_subject(s):
+    """Plural compound subject ('X and Y') with a singular verb: change the verb only.
+    Both conjuncts must be in the closed plural-noun list, so ordinary 'and' phrases are not touched.
+    'Skills gaps and resource constraints is examples' -> the verb becomes 'are'."""
+    out = []
+    for m in _COMPOUND_PLURAL_RX.finditer(s):
+        a, b = _last_word(m.group("a")), _last_word(m.group("b"))
+        if a in _COMPOUND_PLURAL_NOUNS and b in _COMPOUND_PLURAL_NOUNS:
+            v = m.group("verb").lower()
+            out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), _COMPOUND_PLURAL_VERB[v]),
+                        "Subject-verb agreement (plural compound subject)"))
     return out
 
 
@@ -433,6 +501,13 @@ def grammar_regressions(orig, cand):
     An occurrence is new when its (type, locator) pair was not in the original. So removing one article error
     and adding a different article error of the same type is still reported. Aggregate counts are not used."""
     worse = sorted({t for t, _ in error_occurrences(cand) - error_occurrences(orig)})
+    # Compound plural subject with a singular verb: count mismatches the candidate has that the original did not.
+    _cand_bad = {m.group(0).lower() for m in _COMPOUND_PLURAL_RX.finditer(cand)
+                 if _last_word(m.group("a")) in _COMPOUND_PLURAL_NOUNS and _last_word(m.group("b")) in _COMPOUND_PLURAL_NOUNS}
+    _orig_bad = {m.group(0).lower() for m in _COMPOUND_PLURAL_RX.finditer(orig)
+                 if _last_word(m.group("a")) in _COMPOUND_PLURAL_NOUNS and _last_word(m.group("b")) in _COMPOUND_PLURAL_NOUNS}
+    if _cand_bad - _orig_bad:
+        worse.append("subject_verb")
     # Subject-verb: a candidate that re-introduces a disagreement the original did not have.
     for m in _SUBJ_RX.finditer(cand):
         noun, verb = m.group("noun").lower(), m.group("verb").lower()
@@ -443,6 +518,41 @@ def grammar_regressions(orig, cand):
             if not any(x.group("noun").lower() == noun and x.group("verb").lower() == verb for x in _SUBJ_RX.finditer(orig)):
                 worse.append("subject_verb")
     return sorted(set(worse))
+
+
+# Finite-verb construction broken by an adverb: "were clearly shows" (bare -s) and "were clearly show" (base form)
+# are both ungrammatical. Neither is repaired automatically; any sentence containing one is counted as an error.
+_BARE_S_AFTER_PLURAL_AUX_RX = re.compile(
+    r"\b(?:were|are|have)\s+(?:clearly|quickly|easily|directly|largely|mostly|strongly|slowly|rapidly|significantly"
+    r"|substantially|generally)\s+(?:shows?|presents?|indicates?|reduces?|suggests?)\b", re.I)
+_ADJ_FOR_ADV_RX = re.compile(
+    r"\b(?:work|works|worked|working|perform|performs|performed|performing|function|functions|functioned|operate|"
+    r"operates|operated|run|runs|ran|behave|behaves|behaved)\s+(?:good|bad|quick|slow|careful|easy)"
+    r"(?=\s*(?:[,.;:!?)]|\s(?:and|but|or|when|in|under|with|for|because|although|while)\b|$))", re.I)
+
+
+def residual_agreement_errors(s):
+    """Count agreement, verb-form and adverb errors detectable in one sentence.
+
+    Pattern-only counts (no call into form_rules, which calls this function to validate its own proposals):
+    subject-verb mismatches from _SUBJ_RX, compound-plural subjects with a singular verb, a bare -s verb after a
+    plural auxiliary plus manner adverb, and a verb followed by an adjective that should be an adverb.
+    Used by correction_outcomes to decide whether an applied grammar edit still leaves a detectable error."""
+    s = s or ""
+    n = 0
+    for m in _SUBJ_RX.finditer(s):
+        noun, verb = m.group("noun").lower(), m.group("verb").lower()
+        if noun in SINGULAR_SUBJECT_NOUNS and verb in PLURAL_FORMS:
+            n += 1
+        elif noun in PLURAL_SUBJECT_NOUNS and verb in SINGULAR_FORMS:
+            n += 1
+    for m in _COMPOUND_PLURAL_RX.finditer(s):
+        if _last_word(m.group("a")) in _COMPOUND_PLURAL_NOUNS and _last_word(m.group("b")) in _COMPOUND_PLURAL_NOUNS \
+                and m.group("verb").lower() in _COMPOUND_PLURAL_VERB:
+            n += 1
+    n += len(_BARE_S_AFTER_PLURAL_AUX_RX.findall(s))
+    n += len(_ADJ_FOR_ADV_RX.findall(s))
+    return n
 
 
 def is_genuine_fix(orig, cand):

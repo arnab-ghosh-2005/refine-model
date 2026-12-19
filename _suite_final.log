@@ -1,10 +1,14 @@
-...........................................................................................................................C:\Users\Arnab\Desktop\refine\service\.venv\Lib\site-packages\starlette\testclient.py:40: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
-  _PortalFactoryType = typing.Callable[[], typing.ContextManager[anyio.abc.BlockingPortal]]
-.......................................................................................................................................................................................................................................
+.......................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
 ----------------------------------------------------------------------
-Ran 354 tests in 59.543s
+Ran 519 tests in 153.864s
 
 OK
+  dual-document recovery: 1 content region(s) updated
+  dual-document recovery: 1 content region(s) updated
+  dual-document recovery: 1 content region(s) updated
+  dual-document recovery: 1 content region(s) updated
+  dual-document recovery: 1 content region(s) updated
+  dual-document recovery: 1 content region(s) updated
   dual-document recovery: 1 content region(s) updated
   dual-document recovery: 1 content region(s) updated
   dual-document recovery: 1 content region(s) updated

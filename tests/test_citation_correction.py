@@ -155,20 +155,33 @@ if __name__ == "__main__":
 
 
 class ThreePlusAuthorsTests(unittest.TestCase):
-    def test_parenthetical_three_authors_uses_et_al(self):
+    # Default: author names are preserved (house style is auto-detected, not explicitly required).
+    def test_default_preserves_three_author_names_parenthetical(self):
         txt = "ROAS can mislead (Gordon, Moakler and Zettelmeyer, 2023)."
         new, changes, _ = E.correct_citations(txt, REFS, "Harvard")
+        self.assertEqual(new, txt)
+        self.assertEqual(changes, [])
+
+    def test_default_preserves_three_author_names_narrative(self):
+        txt = "Gordon, Moakler and Zettelmeyer (2023) show large errors."
+        new, _, _ = E.correct_citations(txt, REFS, "Harvard")
+        self.assertEqual(new, txt)
+
+    # Explicit opt-in: abbreviation to "et al." when the style is explicitly required.
+    def test_opt_in_parenthetical_three_authors_uses_et_al(self):
+        txt = "ROAS can mislead (Gordon, Moakler and Zettelmeyer, 2023)."
+        new, changes, _ = E.correct_citations(txt, REFS, "Harvard", shorten_three_authors=True)
         self.assertEqual(new, "ROAS can mislead (Gordon et al., 2023).")
         self.assertEqual(len(changes), 1)
 
-    def test_narrative_three_authors_uses_et_al(self):
+    def test_opt_in_narrative_three_authors_uses_et_al(self):
         txt = "Gordon, Moakler and Zettelmeyer (2023) show large errors."
-        new, _, _ = E.correct_citations(txt, REFS, "Harvard")
+        new, _, _ = E.correct_citations(txt, REFS, "Harvard", shorten_three_authors=True)
         self.assertEqual(new, "Gordon et al. (2023) show large errors.")
 
-    def test_apa_ampersand_three_authors(self):
+    def test_opt_in_apa_ampersand_three_authors(self):
         txt = "Errors were large (Gordon, Moakler & Zettelmeyer, 2023)."
-        new, _, _ = E.correct_citations(txt, REFS, "APA 7th")
+        new, _, _ = E.correct_citations(txt, REFS, "APA 7th", shorten_three_authors=True)
         self.assertEqual(new, "Errors were large (Gordon et al., 2023).")
 
     def test_two_authors_unchanged(self):
@@ -179,8 +192,8 @@ class ThreePlusAuthorsTests(unittest.TestCase):
 
     def test_idempotent(self):
         txt = "(Gordon, Moakler and Zettelmeyer, 2023)"
-        once, _, _ = E.correct_citations(txt, REFS, "Harvard")
-        twice, changes, _ = E.correct_citations(once, REFS, "Harvard")
+        once, _, _ = E.correct_citations(txt, REFS, "Harvard", shorten_three_authors=True)
+        twice, changes, _ = E.correct_citations(once, REFS, "Harvard", shorten_three_authors=True)
         self.assertEqual(twice, once)
         self.assertEqual(changes, [])
 

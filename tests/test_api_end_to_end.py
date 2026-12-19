@@ -4,6 +4,8 @@ reopens each and checks the saved content. Model rewrite is disabled here; the m
 offline unit tests. Run from service/."""
 import io
 import json
+import shutil
+import tempfile
 import time
 import unittest
 
@@ -35,6 +37,12 @@ def _docx(body_lines):
 class ApiEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Isolate the test job store from a live server sharing service/data: on startup the worker
+        # re-queues "running" jobs from the store, which would otherwise block behind live work.
+        import dataclasses
+        cls._tmp = tempfile.mkdtemp(prefix="refine_test_data_")
+        cls._orig_settings = main.settings
+        main.settings = dataclasses.replace(main.settings, data_dir=cls._tmp)
         # The context manager runs the app's startup hook (job store, worker). Without it, job creation fails.
         cls._ctx = TestClient(main.app, raise_server_exceptions=False)
         cls.client = cls._ctx.__enter__()
@@ -42,6 +50,8 @@ class ApiEndToEnd(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls._ctx.__exit__(None, None, None)
+        main.settings = cls._orig_settings
+        shutil.rmtree(cls._tmp, ignore_errors=True)
 
     def _run(self, opts, body):
         r = self.client.post("/api/jobs",

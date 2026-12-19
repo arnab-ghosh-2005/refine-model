@@ -71,6 +71,104 @@ class DualDocumentRecovery(unittest.TestCase):
             "This House believes that the government should fund public transport.")
         self.assertTrue(any("sentence tail" in r["reason"] for r in rows))
 
+    def test_valid_paraphrase_is_preserved(self):
+        original = _docx(["The policy offers meaningful benefits to households."])
+        humanised = _docx(["The policy provides meaningful benefits to households."])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 0)
+        self.assertEqual(summary["sentences_inserted"], 0)
+        self.assertTrue(any(r["outcome"] == "preserved" for r in rows))
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(cur.paras[1].text,
+                         "The policy provides meaningful benefits to households.")
+
+    def test_currency_change_is_corrected_without_discarding_valid_wording(self):
+        original = _docx(["The project costs USD 20 million and begins in 2025."])
+        humanised = _docx(["The project costs USD 30 million and begins in 2025."])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 1)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(cur.paras[1].text,
+                         "The project costs USD 20 million and begins in 2025.")
+        self.assertTrue(any(r["issue_type"] == "currency_changed" for r in rows))
+
+    def test_entity_swap_is_corrected_with_source_evidence(self):
+        original = _docx(["Acme controls the account and Smith approves it."])
+        humanised = _docx(["Globex controls the account and Jones approves it."])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 1)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(cur.paras[1].text,
+                         "Acme controls the account and Smith approves it.")
+        self.assertTrue(any(r["issue_type"] == "entity_or_actor_changed" for r in rows))
+
+    def test_responsibility_change_is_corrected(self):
+        original = _docx(["The committee is responsible for approving the release."])
+        humanised = _docx(["The committee is responsible for rejecting the release."])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 1)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(cur.paras[1].text,
+                         "The committee is responsible for approving the release.")
+        self.assertTrue(any(r["issue_type"] == "responsibility_changed" for r in rows))
+
+    def test_fabricated_claim_is_flagged_and_restored(self):
+        original = _docx(["The system records audit entries."])
+        humanised = _docx([
+            "The system records audit entries and automatically deletes all retained evidence "
+            "without any human review."
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 1)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(cur.paras[1].text, "The system records audit entries.")
+        self.assertTrue(any(r["issue_type"] == "fabricated_or_unsupported_claim" for r in rows))
+
+    def test_numerical_and_technical_errors_are_corrected(self):
+        original = _docx([
+            "The budget is 20 million. The ransomware protocol uses AES-256 encryption."
+        ])
+        humanised = _docx([
+            "The budget is 30 million. The malware protocol uses AES-256 encryption."
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 2)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(
+            cur.paras[1].text,
+            "The budget is 20 million. The ransomware protocol uses AES-256 encryption.")
+        self.assertTrue(any(r["issue_type"] == "numerical_value_changed" for r in rows))
+        self.assertTrue(any(r["issue_type"] == "technical_terminology_changed" for r in rows))
+
+    def test_missing_fact_is_corrected_from_original(self):
+        original = _docx(["The project costs 20 million and starts in 2025."])
+        humanised = _docx(["The project costs 20 million."])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 1)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(cur.paras[1].text,
+                         "The project costs 20 million and starts in 2025.")
+        self.assertTrue(any(r["issue_type"] == "missing_sentence_tail" for r in rows))
+
+    def test_final_validation_reports_unresolved_items(self):
+        original = _docx(["Public transport investment improves access to jobs."])
+        humanised = _docx([
+            "Public transport investment improves access to jobs for residents. "
+            "Public transport investment improves access to jobs for students."
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, _, _ = DR.analyse(base, cur)
+        validation = DR.validate(base, cur, rows)
+        self.assertEqual(validation["status"], "NEEDS_REVIEW")
+        self.assertGreater(validation["unresolved"], 0)
+
 
 class SentenceAlignment(unittest.TestCase):
     """Positive, negative and ambiguous alignment cases for the sentence matcher."""

@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 
 HAIKU_MODEL = "claude-haiku-5-5"
@@ -20,7 +22,8 @@ MAX_BACKOFF_SECONDS = 30.0
 ISSUE_TYPES = {
     "none", "missing_facts", "numerical_relationship", "currency",
     "entity_or_actor", "responsibility", "terminology", "citation",
-    "semantic_distortion", "fabricated_claim", "timeline",
+    "semantic_distortion", "fabricated_claim", "timeline", "grammar",
+    "redundant_content",
 }
 
 
@@ -35,6 +38,7 @@ class AnthropicSemanticProvider:
         max_retries=MAX_RETRIES,
         batch_size=8,
         max_tokens=None,
+        max_parallel_requests=4,
         transport=None,
         sleep=time.sleep,
         rand=random.random,
@@ -48,11 +52,13 @@ class AnthropicSemanticProvider:
         self.timeout = float(timeout or os.getenv("ANTHROPIC_TIMEOUT_SECONDS", "30"))
         self.max_retries = int(max_retries)
         self.batch_size = int(batch_size)
+        self.max_parallel_requests = max(1, int(max_parallel_requests))
         self.max_tokens = int(
             max_tokens or os.getenv("ANTHROPIC_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)))
         self.transport = transport or urllib.request.urlopen
         self.sleep = sleep
         self.rand = rand
+        self.usage_lock = threading.Lock()
         self.usage = {
             "requests": 0,
             "retries": 0,
@@ -104,7 +110,8 @@ class AnthropicSemanticProvider:
         last_error = None
         for attempt in range(self.max_retries):
             try:
-                self.usage["requests"] += 1
+                with self.usage_lock:
+                    self.usage["requests"] += 1
                 with self.transport(request, timeout=self.timeout) as response:
                     raw = response.read().decode("utf-8")
                 return json.loads(raw)
@@ -113,12 +120,14 @@ class AnthropicSemanticProvider:
                 status = exc.code
                 if status not in RETRYABLE_STATUS:
                     raise RuntimeError("Anthropic HTTP %d" % status) from exc
-                self.usage["retries"] += 1
+                with self.usage_lock:
+                    self.usage["retries"] += 1
                 if attempt + 1 < self.max_retries:
                     self.sleep(self._backoff_delay(attempt, self._retry_after(exc)))
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 last_error = exc
-                self.usage["retries"] += 1
+                with self.usage_lock:
+                    self.usage["retries"] += 1
                 if attempt + 1 < self.max_retries:
                     self.sleep(self._backoff_delay(attempt))
         raise RuntimeError("Anthropic request failed after retries: %s" % last_error)
@@ -136,9 +145,19 @@ class AnthropicSemanticProvider:
             if isinstance(block, dict) and block.get("type") == "text"
         ).strip()
         usage = data.get("usage", {}) if isinstance(data, dict) else {}
-        self.usage["input_tokens"] += int(usage.get("input_tokens", 0))
-        self.usage["output_tokens"] += int(usage.get("output_tokens", 0))
+        with self.usage_lock:
+            self.usage["input_tokens"] += int(usage.get("input_tokens", 0))
+            self.usage["output_tokens"] += int(usage.get("output_tokens", 0))
         return text
+
+    def reset_usage(self):
+        with self.usage_lock:
+            self.usage = {
+                "requests": 0,
+                "retries": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+            }
 
     def _build_prompt(self, items):
         payload = [
@@ -150,26 +169,17 @@ class AnthropicSemanticProvider:
             for item in items
         ]
         return (
-            "You are a source-grounded semantic detector for academic documents.\n"
             "Compare each original source sentence with its damaged sentence.\n"
-            "Return JSON only with this shape:\n"
-            "{\"results\":[{\"id\":\"...\",\"has_semantic_error\":true,"
-            "\"issue_type\":\"...\",\"confidence\":0.0,"
-            "\"evidence\":\"...\",\"correction_instruction\":\"...\","
-            "\"preserve\":[\"...\"],"
-            "\"edits\":[{\"find\":\"...\",\"replace\":\"...\"}]}]}\n"
-            "issue_type must be one of: none, missing_facts, numerical_relationship, "
-            "currency, entity_or_actor, responsibility, terminology, citation, "
-            "semantic_distortion, fabricated_claim, timeline.\n"
-            "For each error, also provide 'edits': a short ordered list of minimal "
-            "find-and-replace edits that repair the damaged sentence using the "
-            "original as authority. Each 'find' must be an exact substring of the "
-            "damaged sentence and each 'replace' must be the source-grounded "
-            "replacement text. Prefer small local edits over rewriting the whole "
-            "sentence, and change only what the original requires. For no error, "
-            "use an empty list for edits.\n"
-            "Do not invent facts. Preserve valid wording and formatting. "
-            "For no error, use issue_type none and a no-change instruction.\n"
+            "Return JSON only: {\"results\":[{\"id\":\"...\","
+            "\"has_semantic_error\":true,\"issue_type\":\"...\",\"confidence\":0.0,"
+            "\"edits\":[{\"find\":\"exact damaged substring\",\"replace\":\"source text\"}]}]}.\n"
+            "issue_type: none, missing_facts, numerical_relationship, currency, "
+            "entity_or_actor, responsibility, terminology, citation, "
+            "semantic_distortion, fabricated_claim, timeline, grammar, redundant_content.\n"
+            "Use edits for every error. Prefer short exact find-and-replace edits. "
+            "An empty original means no source counterpart; use redundant_content "
+            "and replace the exact damaged sentence with an empty string. "
+            "Do not invent facts or change valid wording.\n"
             "Input:\n" + json.dumps(payload, ensure_ascii=False)
         )
 
@@ -184,11 +194,20 @@ class AnthropicSemanticProvider:
         confidence = result.get("confidence")
         if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             raise ValueError("confidence must be between 0 and 1")
-        if not isinstance(result.get("evidence"), str):
+        evidence = result.get("evidence")
+        if evidence is None:
+            evidence = "Source-grounded %s issue detected." % issue
+        if not isinstance(evidence, str):
             raise ValueError("evidence must be a string")
-        if not isinstance(result.get("correction_instruction"), str):
+        correction_instruction = result.get("correction_instruction")
+        if correction_instruction is None:
+            correction_instruction = (
+                "Apply the listed structured edits."
+                if result["has_semantic_error"] else "No change required."
+            )
+        if not isinstance(correction_instruction, str):
             raise ValueError("correction_instruction must be a string")
-        preserve = result.get("preserve")
+        preserve = result.get("preserve", [])
         if not isinstance(preserve, list) or not all(isinstance(x, str) for x in preserve):
             raise ValueError("preserve must be a list of strings")
         if result["has_semantic_error"] != (issue != "none"):
@@ -216,34 +235,47 @@ class AnthropicSemanticProvider:
             "has_semantic_error": result["has_semantic_error"],
             "issue_type": issue,
             "confidence": float(confidence),
-            "evidence": result["evidence"].strip(),
-            "correction_instruction": result["correction_instruction"].strip(),
+            "evidence": evidence.strip(),
+            "correction_instruction": correction_instruction.strip(),
             "preserve": preserve,
             "edits": clean_edits,
         }
 
-    def detect_batch(self, items):
+    def _detect_batch_once(self, batch):
         results = []
-        for start in range(0, len(items), self.batch_size):
-            batch = items[start:start + self.batch_size]
-            body = {
-                "model": self.model,
-                "max_tokens": self.max_tokens,
-                "messages": [{"role": "user", "content": self._build_prompt(batch)}],
-            }
-            data = self._request("POST", "/v1/messages", body)
-            stop_reason = data.get("stop_reason") if isinstance(data, dict) else None
-            if stop_reason not in (None, "end_turn"):
-                raise RuntimeError("Anthropic incomplete response: %s" % stop_reason)
-            text = self._extract_text(data)
-            try:
-                parsed = json.loads(text)
-            except ValueError as exc:
-                raise RuntimeError("Anthropic returned invalid JSON") from exc
-            rows = parsed.get("results") if isinstance(parsed, dict) else None
-            if not isinstance(rows, list) or len(rows) != len(batch):
-                raise RuntimeError("Anthropic JSON result count mismatch")
-            by_id = {row.get("id"): row for row in rows if isinstance(row, dict)}
-            for item in batch:
-                results.append(self._validate_result(by_id.get(item["id"]), item["id"]))
+        body = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": [{"role": "user", "content": self._build_prompt(batch)}],
+        }
+        data = self._request("POST", "/v1/messages", body)
+        stop_reason = data.get("stop_reason") if isinstance(data, dict) else None
+        if stop_reason not in (None, "end_turn"):
+            raise RuntimeError("Anthropic incomplete response: %s" % stop_reason)
+        text = self._extract_text(data)
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise RuntimeError("Anthropic returned invalid JSON") from exc
+        rows = parsed.get("results") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list) or len(rows) != len(batch):
+            raise RuntimeError("Anthropic JSON result count mismatch")
+        by_id = {row.get("id"): row for row in rows if isinstance(row, dict)}
+        for item in batch:
+            results.append(self._validate_result(by_id.get(item["id"]), item["id"]))
+        return results
+
+    def detect_batch(self, items):
+        batches = [
+            items[start:start + self.batch_size]
+            for start in range(0, len(items), self.batch_size)
+        ]
+        if len(batches) <= 1:
+            return self._detect_batch_once(batches[0]) if batches else []
+        with ThreadPoolExecutor(
+                max_workers=min(self.max_parallel_requests, len(batches))) as executor:
+            batch_results = list(executor.map(self._detect_batch_once, batches))
+        results = []
+        for rows in batch_results:
+            results.extend(rows)
         return results

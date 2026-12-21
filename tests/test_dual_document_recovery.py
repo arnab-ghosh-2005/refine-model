@@ -169,6 +169,85 @@ class DualDocumentRecovery(unittest.TestCase):
         self.assertEqual(validation["status"], "NEEDS_REVIEW")
         self.assertGreater(validation["unresolved"], 0)
 
+    def test_extra_humanised_sentence_is_source_unresolved(self):
+        original = _docx(["The policy improves access for residents."])
+        humanised = _docx([
+            "The policy improves access for residents.",
+            "There are, however, limitations.",
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, _, _ = DR.analyse(base, cur)
+        validation = DR.validate(base, cur, rows)
+        self.assertEqual(validation["status"], "NEEDS_REVIEW")
+        self.assertEqual(validation["source_unresolved"], 1)
+        self.assertGreater(validation["unresolved"], 0)
+
+    def test_redundant_humanised_sentence_is_removed_without_duplicate(self):
+        original = _docx(["The policy improves access for residents."])
+        humanised = _docx([
+            "The policy improves access for residents. "
+            "There are, however, limitations."
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        repairs = {
+            "paragraph_replace": {},
+            "paragraph_insert": [],
+            "sentence_insert": {},
+            "sentence_replace": {
+                cur.paras[1].idx: [{
+                    "original": "",
+                    "current": "There are, however, limitations.",
+                    "kind": "body",
+                    "position": 1,
+                    "reason": "redundant content",
+                }]
+            },
+        }
+        edits, changed = DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(changed, 1)
+        self.assertEqual(cur.paras[1].text,
+                         "The policy improves access for residents.")
+        self.assertEqual(edits[0].after, "")
+
+    def test_semantic_paragraph_alignment_uses_context(self):
+        original = _docx([
+            "The project uses a novel classifier for customer retention.",
+            "The report describes a second unrelated operational process.",
+        ])
+        humanised = _docx([
+            "A novel classifier is used for customer retention.",
+            "The report describes a second unrelated operational process.",
+        ])
+
+        class FakeEncoder:
+            def encode(self, texts, convert_to_numpy=True,
+                       normalize_embeddings=True):
+                vectors = []
+                for text in texts:
+                    if "classifier" in text:
+                        vectors.append([1.0, 0.0])
+                    else:
+                        vectors.append([0.0, 1.0])
+                return vectors
+
+        matches, _ = DR._align_paragraphs(
+            E.Docx(original), E.Docx(humanised), FakeEncoder())
+        self.assertEqual(matches[1], 1)
+
+    def test_protected_claude_location_is_not_overridden(self):
+        original = _docx([
+            "The policy improves access for residents.",
+        ])
+        humanised = _docx([
+            "The policy provides access for residents.",
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, _ = DR.analyse(
+            base, cur, protected_locations={(cur.paras[1].idx, 0)})
+        self.assertTrue(any(r["outcome"] == "preserved"
+                            for r in rows))
+        self.assertFalse(repairs["sentence_replace"])
+
 
 class SentenceAlignment(unittest.TestCase):
     """Positive, negative and ambiguous alignment cases for the sentence matcher."""

@@ -1,7 +1,10 @@
 """Source-grounded semantic recovery integrated with the refinery pipeline."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections import OrderedDict
 
 try:
     from . import dual_document_recovery as DR
@@ -118,6 +121,12 @@ class SemanticValidator:
         self.similarity_threshold = similarity_threshold
 
     def validate(self, original, candidate):
+        if not original.strip():
+            return (
+                candidate == "",
+                "redundant content removed"
+                if candidate == "" else "source-less content was not removed",
+            )
         if not candidate or not isinstance(candidate, str):
             return False, "empty candidate"
         if DR._ratio(original, candidate) < self.similarity_threshold:
@@ -191,8 +200,26 @@ SEMANTIC_DISTORTION_CUES = {
 COMMON_PARAPHRASE_VERBS = {
     "examines", "funds", "keeps", "records", "reviews", "supports",
     "uses", "utilises", "provides", "offers", "enhances", "improves",
+    "considers", "across", "throughout", "assesses", "gives", "helps", "assists",
 }
 COMMON_PARAPHRASE_WORDS = COMMON_PARAPHRASE_VERBS | {"before", "prior", "to"}
+
+
+def _canon_set(words):
+    return {DR._canon(w) for w in words}
+
+
+def _is_paraphrase_word(word):
+    return word in {"before", "prior", "to"} or any(
+        word in group for group in DR.PARAPHRASE_EQUIVALENTS)
+
+
+def _paraphrase_only(o_words, c_words):
+    """True when every differing word is a known paraphrase (group-canonical comparison)."""
+    o_c, c_c = _canon_set(o_words), _canon_set(c_words)
+    diff = (o_c - c_c) | (c_c - o_c)
+    return all(_is_paraphrase_word(w) for w in diff)
+
 
 
 def _citation_identity(text):
@@ -229,8 +256,7 @@ def _heuristic_issue(original, damaged):
         if issue and issue["issue_type"] == "missing_facts_or_details":
             o_content = DR._content_words(original)
             c_content = DR._content_words(damaged)
-            if ((o_content - c_content) | (c_content - o_content)
-                    <= COMMON_PARAPHRASE_WORDS):
+            if _paraphrase_only(o_content, c_content):
                 issue = None
     if issue:
         mapped = _ISSUE_MAP.get(issue["issue_type"], "semantic_distortion")
@@ -241,9 +267,9 @@ def _heuristic_issue(original, damaged):
     ratio = DR._ratio(original, damaged)
     missing = o_content - c_content
     added = c_content - o_content
-    if (missing or added) and (missing | added) <= COMMON_PARAPHRASE_WORDS:
+    if (missing or added) and _paraphrase_only(missing, added):
         return None
-    if ratio >= 0.30 and len(missing) >= 2:
+    if ratio >= 0.30 and len(_canon_set(missing) - _canon_set(c_content)) >= 2:
         return {
             "issue_type": "missing_facts",
             "confidence": 0.90,
@@ -287,6 +313,7 @@ class SemanticRecoveryPipeline:
         fallback_provider=None,
         max_rewrites=2,
         log=lambda *a: None,
+        cache_max_entries=2048,
     ):
         self.provider = provider
         self.local_rewriter = local_rewriter
@@ -294,16 +321,68 @@ class SemanticRecoveryPipeline:
         self.fallback_provider = fallback_provider or HeuristicFallbackProvider()
         self.max_rewrites = max_rewrites
         self.log = log
+        self.cache = OrderedDict()
+        self.cache_max_entries = cache_max_entries
+        self.reset_metrics()
+
+    def reset_metrics(self):
         self.metrics = {
             "provider_calls": 0,
+            "provider_batches": 0,
             "provider_fallbacks": 0,
+            "cache_hits": 0,
+            "cache_misses": 0,
             "minimal_edit_successes": 0,
             "local_rewrites": 0,
             "structured_local_rewrites": 0,
             "local_successes": 0,
             "source_fallbacks": 0,
             "unresolved": 0,
+            "protected_locations": [],
         }
+
+    @staticmethod
+    def _cache_key(original, damaged):
+        payload = json.dumps(
+            [re.sub(r"\s+", " ", original or "").strip(),
+             re.sub(r"\s+", " ", damaged or "").strip()],
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def _cached_instruction(self, original, damaged):
+        key = self._cache_key(original, damaged)
+        if key in self.cache:
+            instruction = self.cache.pop(key)
+            self.cache[key] = instruction
+            self.metrics["cache_hits"] += 1
+            return instruction
+        self.metrics["cache_misses"] += 1
+        return None
+
+    def _store_instruction(self, original, damaged, instruction):
+        if self.cache_max_entries <= 0:
+            return
+        key = self._cache_key(original, damaged)
+        self.cache[key] = instruction
+        self.cache.move_to_end(key)
+        while len(self.cache) > self.cache_max_entries:
+            self.cache.popitem(last=False)
+
+    def _detect_instruction(self, item):
+        cached = self._cached_instruction(item["original"], item["damaged"])
+        if cached is not None:
+            return cached
+        try:
+            instruction = self.provider.detect_batch([item])[0]
+            self.metrics["provider_calls"] += 1
+            self.metrics["provider_batches"] += 1
+        except Exception as exc:
+            instruction = self.fallback_provider.detect_batch([item])[0]
+            self.metrics["provider_fallbacks"] += 1
+            self.log("semantic provider fallback: %s" % str(exc)[:120])
+        self._store_instruction(item["original"], item["damaged"], instruction)
+        return instruction
 
     def _local_rewrite(self, original, damaged, instruction, retry=False):
         """Use the concise structured prompt when the rewriter supports it."""
@@ -323,13 +402,7 @@ class SemanticRecoveryPipeline:
     def process_pair(self, item_id, original, damaged, instruction=None):
         item = {"id": item_id, "original": original, "damaged": damaged}
         if instruction is None:
-            try:
-                instruction = self.provider.detect_batch([item])[0]
-                self.metrics["provider_calls"] += 1
-            except Exception as exc:
-                instruction = self.fallback_provider.detect_batch([item])[0]
-                self.metrics["provider_fallbacks"] += 1
-                self.log("semantic provider fallback: %s" % str(exc)[:120])
+            instruction = self._detect_instruction(item)
 
         if not instruction["has_semantic_error"]:
             return {
@@ -342,6 +415,36 @@ class SemanticRecoveryPipeline:
                 "fallback": None,
                 "method": "none",
                 "validation": "no semantic error",
+            }
+
+        if not original.strip() and instruction["issue_type"] == "redundant_content":
+            edited = apply_minimal_edits(damaged, instruction.get("edits"))
+            if edited is not None:
+                valid, reason = self.validator.validate(original, edited)
+                if valid:
+                    self.metrics["minimal_edit_successes"] += 1
+                    return {
+                        "id": item_id,
+                        "original": original,
+                        "damaged": damaged,
+                        "outcome": "corrected",
+                        "candidate": edited,
+                        "instruction": instruction,
+                        "fallback": None,
+                        "method": "minimal_edit",
+                        "validation": reason,
+                    }
+            self.metrics["unresolved"] += 1
+            return {
+                "id": item_id,
+                "original": original,
+                "damaged": damaged,
+                "outcome": "unresolved",
+                "candidate": damaged,
+                "instruction": instruction,
+                "fallback": "none",
+                "method": "unresolved",
+                "validation": "redundant-content removal was not verified",
             }
 
         # Deterministic minimal sentence-level edits from the guidance, if any.
@@ -414,13 +517,28 @@ class SemanticRecoveryPipeline:
         }
 
     def process_batch(self, items):
-        try:
-            instructions = self.provider.detect_batch(items)
-            self.metrics["provider_calls"] += len(items)
-        except Exception as exc:
-            instructions = self.fallback_provider.detect_batch(items)
-            self.metrics["provider_fallbacks"] += len(items)
-            self.log("semantic provider batch fallback: %s" % str(exc)[:120])
+        instructions = [None] * len(items)
+        uncached = []
+        for i, item in enumerate(items):
+            cached = self._cached_instruction(item["original"], item["damaged"])
+            if cached is not None:
+                instructions[i] = cached
+            else:
+                uncached.append((i, item))
+        if uncached:
+            try:
+                detected = self.provider.detect_batch([item for _, item in uncached])
+                self.metrics["provider_calls"] += len(uncached)
+                self.metrics["provider_batches"] += 1
+            except Exception as exc:
+                detected = self.fallback_provider.detect_batch(
+                    [item for _, item in uncached])
+                self.metrics["provider_fallbacks"] += len(uncached)
+                self.log("semantic provider batch fallback: %s" % str(exc)[:120])
+            for (i, item), instruction in zip(uncached, detected):
+                instructions[i] = instruction
+                self._store_instruction(
+                    item["original"], item["damaged"], instruction)
         return [
             self.process_pair(
                 item["id"], item["original"], item["damaged"],
@@ -429,17 +547,27 @@ class SemanticRecoveryPipeline:
         ]
 
 
-def recover_document(base, cur, pipeline):
-    """Return verified sentence repairs from source-grounded semantic guidance."""
+def recover_document(base, cur, pipeline, st=None):
+    """Return verified sentence repairs from source-grounded semantic guidance.
+
+    ``st`` is the sentence encoder used for sentence alignment. Without it, reworded sentences
+    fall below the lexical threshold and are misread as missing, so the same encoder the rest of
+    the pipeline uses is passed through.
+    """
+    pipeline.reset_metrics()
+    reset_usage = getattr(pipeline.provider, "reset_usage", None)
+    if callable(reset_usage):
+        reset_usage()
     cur_by_idx = {p.idx: p for p in DR._paragraphs(cur)}
-    matches, _ = DR._align_paragraphs(base, cur)
+    matches, _ = DR._align_paragraphs(base, cur, st)
+    matched_cur = set(matches.values())
     items = []
     meta = []
     for bp in DR._paragraphs(base):
         if bp.idx not in matches:
             continue
         cp = cur_by_idx[matches[bp.idx]]
-        bs, cs, sent_matches, _, _ = DR._sentence_matches(bp.text, cp.text)
+        bs, cs, sent_matches, _, _ = DR._sentence_matches(bp.text, cp.text, st)
         for bi, ci in sent_matches.items():
             item_id = "%d:%d" % (bp.idx, bi)
             items.append({
@@ -454,6 +582,41 @@ def recover_document(base, cur, pipeline):
                 "original": bs[bi],
                 "damaged": cs[ci],
             })
+        for ci, c in enumerate(cs):
+            if ci in sent_matches.values():
+                continue
+            item_id = "extra:%d:%d" % (cp.idx, ci)
+            items.append({
+                "id": item_id,
+                "original": "",
+                "damaged": c,
+            })
+            meta.append({
+                "paragraph": cp.idx,
+                "position": ci,
+                "kind": bp.kind,
+                "original": "",
+                "damaged": c,
+            })
+
+    for cp in DR._paragraphs(cur):
+        if cp.idx in matched_cur or cp.kind in ("heading", "reference", "empty"):
+            continue
+        for si, sentence in enumerate(DR._sentence_tuples(
+                type("P", (), {"text": cp.text})())):
+            item_id = "extra-paragraph:%d:%d" % (cp.idx, si)
+            items.append({
+                "id": item_id,
+                "original": "",
+                "damaged": sentence,
+            })
+            meta.append({
+                "paragraph": cp.idx,
+                "position": si,
+                "kind": cp.kind,
+                "original": "",
+                "damaged": sentence,
+            })
 
     repairs = {
         "paragraph_replace": {},
@@ -466,6 +629,7 @@ def recover_document(base, cur, pipeline):
         return rows, repairs, dict(pipeline.metrics)
 
     results = pipeline.process_batch(items)
+    protected_locations = set()
     for result, m in zip(results, meta):
         instruction = result["instruction"]
         row = {
@@ -484,6 +648,7 @@ def recover_document(base, cur, pipeline):
         }
         rows.append(row)
         if result["outcome"] == "corrected":
+            protected_locations.add((m["paragraph"], m["position"]))
             method = result.get("method")
             if result["fallback"] == "source":
                 repair_reason = "reliable source fallback"
@@ -501,4 +666,5 @@ def recover_document(base, cur, pipeline):
                 "confidence": instruction["confidence"],
                 "evidence": instruction["evidence"],
             })
+    pipeline.metrics["protected_locations"] = sorted(protected_locations)
     return rows, repairs, dict(pipeline.metrics)

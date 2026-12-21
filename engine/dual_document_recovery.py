@@ -21,13 +21,14 @@ PROTECTED_KINDS = {
 }
 RECOVERABLE_KINDS = {"body", "short", "caption", "reference", "speaker_notes",
                      "timing", "meta", "heading"}
-BODY_WORD_KINDS = {"body", "short", "heading", "caption"}
+BODY_WORD_KINDS = {"body", "short", "caption"}
 OUTCOMES = ("preserved", "restored", "corrected", "unresolved")
 # Minimum gap between the best and second-best candidate sentence. Smaller gaps are ambiguous.
 MATCH_MARGIN = 0.05
 PARAPHRASE_EQUIVALENTS = (
     {"offers", "provides", "gives"},
-    {"reviews", "examines", "assesses"},
+    {"reviews", "examines", "assesses", "considers"},
+    {"across", "throughout"},
     {"funds", "supports", "helps", "assists"},
     {"records", "keeps"},
     {"uses", "utilises"},
@@ -79,6 +80,14 @@ def _content_words(text):
     return {w.lower() for w in _words(text) if w.lower() not in CONTENT_STOPWORDS}
 
 
+def _canon(word):
+    """Map a word to a canonical representative of its paraphrase group (identity otherwise)."""
+    for group in PARAPHRASE_EQUIVALENTS:
+        if word in group:
+            return min(group)
+    return word
+
+
 def _is_contained_claim(original, current):
     similarity = _ratio(original, current)
     o_content = _content_words(original)
@@ -86,16 +95,41 @@ def _is_contained_claim(original, current):
     return similarity >= 0.50 and o_content and o_content <= c_content
 
 
+CURRENCY_WORD_RE = re.compile(r"\b(pounds?|sterling|dollars?|euros?)\b", re.I)
+_CURRENCY_CODE = {"pound": "gbp", "pounds": "gbp", "sterling": "gbp",
+                  "dollar": "usd", "dollars": "usd", "euro": "eur", "euros": "eur"}
+
+
 def _currency_values(text):
-    return {m.group(0).lower().replace(" ", "") for m in CURRENCY_RE.finditer(text)}
+    """Currency amounts plus currency codes; word forms ("pounds", "dollars") map to codes."""
+    values = {m.group(0).lower().replace(" ", "") for m in CURRENCY_RE.finditer(text)}
+    values.update(_CURRENCY_CODE[m.group(1).lower()] for m in CURRENCY_WORD_RE.finditer(text))
+    return values
+
+
+def _strip_citations(text):
+    """Remove citation text so author names and years inside citations are not read as content."""
+    text = CIT_NARR.sub(" ", CIT_PAREN.sub(" ", text))
+    text = MAL_BARE_CIT.sub(" ", text)
+    return re.sub(r"\(\s*(?:19|20)\d{2}[a-z]?\s*\)", " ", text)
+
+
+def _sentence_initial(text, pos):
+    prefix = text[:pos].rstrip()
+    return prefix == "" or prefix[-1] in ".!?:;\"'\u201c\u201d("
 
 
 def _proper_names(text):
+    """Named entities. Sentence-initial single words are ordinary capitalisation, not names."""
+    clean = _strip_citations(text)
     names = set()
-    for m in PROPER_RE.finditer(text):
+    for m in PROPER_RE.finditer(clean):
         value = m.group(0)
-        if value not in ENTITY_STOPWORDS and not value.startswith(("The ", "A ", "An ")):
-            names.add(value)
+        if value in ENTITY_STOPWORDS or value.startswith(("The ", "A ", "An ")):
+            continue
+        if " " not in value and _sentence_initial(clean, m.start()):
+            continue
+        names.add(value)
     return names
 
 
@@ -160,6 +194,8 @@ def _numbers_without_citations(text):
         "",
         text,
     )
+    # Year-only parenthetical citations such as "(2026c)" are not numerical content.
+    text = re.sub(r"\(\s*(?:19|20)\d{2}[a-z]?\s*\)", "", text)
     return re.findall(r"\d+(?:[.,]\d+)?", text)
 
 
@@ -323,12 +359,15 @@ def _semantic_issue_details(original, current):
                                  % (sorted(o_tech), sorted(c_tech)))
 
     if o_content and c_content:
-        coverage = len(o_content & c_content) / float(len(o_content))
-        if len(o_content - c_content) >= 2 and coverage < 0.75:
+        # Known paraphrase pairs ("examines"/"considers", "across"/"throughout") count as the same fact.
+        o_canon = {_canon(w) for w in o_content}
+        c_canon = {_canon(w) for w in c_content}
+        coverage = len(o_canon & c_canon) / float(len(o_canon))
+        if len(o_canon - c_canon) >= 2 and coverage < 0.75:
             return dict(issue_type="missing_facts_or_details",
                         reason="missing facts or details", confidence=0.90,
                         evidence="missing content words %s"
-                                 % sorted(o_content - c_content)[:12])
+                                 % sorted(o_canon - c_canon)[:12])
         added = c_content - o_content
         if len(added) >= 3 and _ratio(original, current) < 0.85:
             return dict(issue_type="fabricated_or_unsupported_claim",
@@ -378,14 +417,61 @@ def _best_match(text, candidates, section=None):
     return best, best_ratio
 
 
-def _align_paragraphs(base, cur):
-    """Greedy paragraph alignment; it never moves content into an unrelated section."""
+def _semantic_paragraph_matrix(base_paras, cur_paras, st):
+    if st is None:
+        return None
+    try:
+        import numpy as np
+        base_vectors = np.asarray(st.encode(
+            [p.text for p in base_paras],
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+        ))
+        cur_vectors = np.asarray(st.encode(
+            [p.text for p in cur_paras],
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+        ))
+        return base_vectors @ cur_vectors.T
+    except Exception:
+        return None
+
+
+def _semantic_best_match(base_index, cur_paras, matrix, section=None):
+    candidates = [
+        (i, p) for i, p in enumerate(cur_paras)
+        if section is None or p.section == section
+    ]
+    scores = sorted(
+        [(float(matrix[base_index, i]), i, p) for i, p in candidates],
+        reverse=True,
+    )
+    if not scores:
+        return None, 0.0
+    best_score, _, best = scores[0]
+    second_score = scores[1][0] if len(scores) > 1 else 0.0
+    if best_score < 0.72 or best_score - second_score < 0.05:
+        return None, 0.0
+    return best, best_score
+
+
+def _align_paragraphs_detailed(base, cur, st=None):
+    """Paragraph alignment in three passes. Returns (matches, unmatched, reordered).
+
+    1. Content match: reference keys, then best same-section similarity (cross-section only for near-exact text).
+    2. Order check: a pair that crosses another pair (base order and current order disagree) is
+       dropped from both. Such paragraphs are reported as reordered, never matched or inserted.
+    3. Gap pairing: unmatched baseline paragraphs that sit between two anchors are paired, in order,
+       with the unused current paragraphs in the same gap and section, but only when the counts agree.
+       This restores a damaged paragraph in place even when its wording has drifted far.
+    """
     base_paras = _paragraphs(base)
     cur_paras = _paragraphs(cur)
+    semantic_matrix = _semantic_paragraph_matrix(base_paras, cur_paras, st)
+    cur_pos = {p.idx: i for i, p in enumerate(cur_paras)}
     matches = {}
-    unmatched = []
     used = set()
-    for bp in base_paras:
+    for base_index, bp in enumerate(base_paras):
         if bp.kind == "reference":
             key = _reference_key(bp.text)
             cp = (next((p for p in cur_paras
@@ -397,6 +483,11 @@ def _align_paragraphs(base, cur):
                 used.add(cp.idx)
                 continue
         cp, r = _best_match(bp.text, cur_paras, section=bp.section)
+        if semantic_matrix is not None:
+            semantic_cp, semantic_r = _semantic_best_match(
+                base_index, cur_paras, semantic_matrix, section=bp.section)
+            if semantic_cp is not None and semantic_r > r:
+                cp, r = semantic_cp, semantic_r
         if cp is None or (r < 0.55 and not _is_contained_claim(bp.text, cp.text)):
             # A missing heading can change the section label. Exact prose still gives a safe cross-section match.
             cp, r = _best_match(bp.text, cur_paras)
@@ -406,9 +497,108 @@ def _align_paragraphs(base, cur):
                 and cp.idx not in used):
             matches[bp.idx] = cp.idx
             used.add(cp.idx)
-        else:
-            unmatched.append(bp)
+
+    # Order check: drop every pair that crosses another pair.
+    base_order = {p.idx: i for i, p in enumerate(base_paras)}
+    reordered = set()
+    items = sorted(matches.items(), key=lambda kv: base_order[kv[0]])
+    for i, (b1, c1) in enumerate(items):
+        for b2, c2 in items[i + 1:]:
+            if cur_pos[c1] > cur_pos[c2]:
+                reordered.update((b1, b2))
+    for b in reordered:
+        matches.pop(b, None)
+    used = set(matches.values())
+
+    # Gap pairing between verified anchors, in order and within the same section.
+    base_by_idx = {p.idx: p for p in base_paras}
+    run = []
+    prev_pos = -1
+    gaps = []
+    for bp in base_paras + [None]:
+        if bp is not None and bp.idx not in matches and bp.idx not in reordered:
+            run.append(bp)
+            continue
+        if run:
+            next_pos = cur_pos[matches[bp.idx]] if bp is not None and bp.idx in matches else len(cur_paras)
+            gaps.append((run, prev_pos, next_pos))
+            run = []
+        if bp is not None and bp.idx in matches:
+            prev_pos = cur_pos[matches[bp.idx]]
+    for run_items, lo, hi in gaps:
+        candidates = [p for p in cur_paras
+                      if lo < cur_pos[p.idx] < hi and p.idx not in used
+                      and p.kind != "heading"]
+        for section in {bp.section for bp in run_items}:
+            bs = [bp for bp in run_items if bp.section == section
+                  and bp.kind not in ("reference", "heading")]
+            cs = [cp for cp in candidates if cp.section == section and cp.kind != "reference"]
+            if bs and len(bs) == len(cs):
+                for bp, cp in zip(bs, cs):
+                    matches[bp.idx] = cp.idx
+                    used.add(cp.idx)
+
+    matched = set(matches)
+    unmatched = [bp for bp in base_paras if bp.idx not in matched and bp.idx not in reordered]
+    return matches, unmatched, [base_by_idx[b] for b in sorted(reordered)]
+
+
+def _align_paragraphs(base, cur, st=None):
+    """Return (matches, unmatched) for content paragraphs.
+
+    Headings are protected; their alignment is kept internally for anchoring only.
+    """
+    full, _, _ = _align_paragraphs_detailed(base, cur, st)
+    base_by_idx = {p.idx: p for p in _paragraphs(base)}
+    matches = {b: c for b, c in full.items() if base_by_idx[b].kind != "heading"}
+    matched_cur = set(matches.values())
+    unmatched = [p for p in _paragraphs(base)
+                 if p.idx not in matches and p.kind != "heading"
+                 and p.idx not in {b for b in full if base_by_idx[b].kind == "heading"}]
     return matches, unmatched
+
+
+def check_role_direction(base, cur, st=None):
+    """Detect a swapped raw/humanised assignment.
+
+    The baseline (raw) document is the authoritative original and is normally the richer one.
+    Per aligned paragraph pair, a signal is counted when one side carries more numeric
+    specifics, currency values or at least two more content words. The input is flagged only
+    when it is richer in several pairs and the baseline is richer in none. Word count alone
+    never decides; a legitimately shorter humanised document has no richer-input signals.
+    """
+    b_paras = _paragraphs(base)
+    c_paras = _paragraphs(cur)
+    if len(b_paras) == len(c_paras):
+        pairs = list(zip(b_paras, c_paras))
+    else:
+        matches, _ = _align_paragraphs(base, cur, st)
+        by_idx = {p.idx: p for p in c_paras}
+        pairs = [(bp, by_idx[matches[bp.idx]]) for bp in b_paras if bp.idx in matches]
+    base_more = 0
+    input_more = 0
+    for bp, cp in pairs:
+        bn = len(_numbers_without_citations(bp.text))
+        cn = len(_numbers_without_citations(cp.text))
+        bc = _content_words(bp.text)
+        cc = _content_words(cp.text)
+        bcur = _currency_values(bp.text)
+        ccur = _currency_values(cp.text)
+        b_signal = bn > cn or len(bc - cc) >= 2 or bool(bcur - ccur)
+        c_signal = cn > bn or len(cc - bc) >= 2 or bool(ccur - bcur)
+        if b_signal and not c_signal:
+            base_more += 1
+        elif c_signal and not b_signal:
+            input_more += 1
+    reversed_roles = input_more >= 3 and base_more == 0
+    reasons = ["input_richer_than_baseline"] if reversed_roles else []
+    return {
+        "reversed": reversed_roles,
+        "reasons": reasons,
+        "pairs": len(pairs),
+        "baseline_richer_pairs": base_more,
+        "input_richer_pairs": input_more,
+    }
 
 
 def _sentence_matches(base_text, cur_text, st=None):
@@ -454,7 +644,7 @@ def _sentence_matches(base_text, cur_text, st=None):
     return bs, cs, matches, unmatched, ambiguous
 
 
-def analyse(base, cur, st=None, log=print):
+def analyse(base, cur, st=None, log=print, protected_locations=None):
     """Analyse original -> humanised content. Returns rows, repairs and summary."""
     rows = []
     repairs = {
@@ -464,11 +654,35 @@ def analyse(base, cur, st=None, log=print):
         "sentence_replace": {},
     }
     cur_by_idx = {p.idx: p for p in _paragraphs(cur)}
-    matches, unmatched = _align_paragraphs(base, cur)
+    protected_locations = set(protected_locations or [])
+    matches, unmatched = _align_paragraphs(base, cur, st)
+    full_matches, _, _ = _align_paragraphs_detailed(base, cur, st)
     cur_paras = _paragraphs(cur)
+    cur_headings = [p for p in cur_paras if p.kind == "heading"]
+    used_headings = {full_matches[p.idx] for p in _paragraphs(base)
+                     if p.kind == "heading" and p.idx in full_matches}
 
     for bp in _paragraphs(base):
         if bp.idx not in matches:
+            # Headings are protected. A heading is preserved when it aligns to a current heading,
+            # or when an equivalent heading exists (its section label may have shifted).
+            if bp.kind == "heading":
+                if bp.idx in full_matches:
+                    rows.append(dict(section=bp.section, kind=bp.kind, original=bp.text,
+                                     outcome="preserved", issue_type="none", confidence=0.95,
+                                     evidence="heading matches original heading",
+                                     reason="heading preserved"))
+                    continue
+                equivalent = next((hp for hp in cur_headings
+                                   if hp.idx not in used_headings
+                                   and _ratio(bp.text, hp.text) >= 0.85), None)
+                if equivalent is not None:
+                    used_headings.add(equivalent.idx)
+                    rows.append(dict(section=bp.section, kind=bp.kind, original=bp.text,
+                                     outcome="preserved", issue_type="none", confidence=0.90,
+                                     evidence="equivalent heading present in humanised document",
+                                     reason="heading preserved"))
+                    continue
             if bp.kind not in RECOVERABLE_KINDS:
                 rows.append(dict(section=bp.section, kind=bp.kind, original=bp.text, outcome="unresolved",
                                  issue_type="unsupported_paragraph_type",
@@ -476,9 +690,14 @@ def analyse(base, cur, st=None, log=print):
                                  reason="paragraph type is not safely recoverable"))
                 continue
             # An insertion is reliable only when one adjacent original paragraph is aligned.
-            prev = next((p for p in reversed(_paragraphs(base)) if p.idx < bp.idx and p.idx in matches), None)
-            nxt = next((p for p in _paragraphs(base) if p.idx > bp.idx and p.idx in matches), None)
-            anchor = (matches[prev.idx] if prev else None, matches[nxt.idx] if nxt else None)
+            # Headings that align are valid anchors too, so restored content stays in its section.
+            anchor_map = dict(full_matches)
+            anchor_map.update(matches)
+            prev = next((p for p in reversed(_paragraphs(base))
+                         if p.idx < bp.idx and p.idx in anchor_map), None)
+            nxt = next((p for p in _paragraphs(base)
+                        if p.idx > bp.idx and p.idx in anchor_map), None)
+            anchor = (anchor_map[prev.idx] if prev else None, anchor_map[nxt.idx] if nxt else None)
             if anchor == (None, None):
                 rows.append(dict(section=bp.section, kind=bp.kind, original=bp.text, outcome="unresolved",
                                  issue_type="missing_paragraph_location",
@@ -536,6 +755,14 @@ def analyse(base, cur, st=None, log=print):
                              reason="missing sentence aligned to the same paragraph"))
 
         for bi, ci in sent_matches.items():
+            if (cp.idx, ci) in protected_locations:
+                rows.append(dict(section=bp.section, kind=bp.kind,
+                                 original=bs[bi], current=cs[ci],
+                                 outcome="preserved", issue_type="none",
+                                 confidence=1.0,
+                                 evidence="Claude-verified correction preserved",
+                                 reason="verified semantic correction retained"))
+                continue
             issue = _semantic_issue_details(bs[bi], cs[ci])
             missing_suffix = _missing_original_suffix(bs[bi], cs[ci])
             if missing_suffix:
@@ -569,6 +796,38 @@ def analyse(base, cur, st=None, log=print):
                                  evidence="aligned sentence has no detected source-grounded issue",
                                  reason="content and meaning preserved"))
 
+        # Humanised sentences with no counterpart in the original are reported, not silently passed.
+        represented = set(sent_matches.values())
+        for ci, c in enumerate(cs):
+            if ci in represented:
+                continue
+            if not c.strip():
+                continue
+            if any(_ratio(b, c) >= 0.70 or _is_contained_claim(c, b) for b in bs):
+                continue
+            rows.append(dict(section=bp.section, kind=bp.kind, original="", current=c,
+                             outcome="unresolved", issue_type="extra_humanised_sentence",
+                             confidence=0.90,
+                             evidence="humanised sentence has no counterpart in the original",
+                             reason="humanised sentence is not grounded in the original"))
+
+    # Humanised paragraphs with no counterpart in the original are reported, not silently passed.
+    used_cur = set(full_matches.values()) | used_headings
+    base_paras_list = _paragraphs(base)
+    base_texts = {_norm(p.text) for p in base_paras_list}
+    for cp in cur_paras:
+        if cp.idx in used_cur or cp.kind == "heading" or not cp.text.strip():
+            continue
+        if _norm(cp.text) in base_texts:
+            continue
+        if any(_ratio(cp.text, bp.text) >= 0.85 for bp in base_paras_list):
+            continue
+        rows.append(dict(section=cp.section, kind=cp.kind, original="", current=cp.text,
+                         outcome="unresolved", issue_type="extra_humanised_sentence",
+                         confidence=0.90,
+                         evidence="humanised paragraph has no counterpart in the original",
+                         reason="humanised paragraph is not grounded in the original"))
+
     counts = Counter(r["outcome"] for r in rows)
     summary = {k: counts.get(k, 0) for k in OUTCOMES}
     summary["items"] = len(rows)
@@ -578,6 +837,8 @@ def analyse(base, cur, st=None, log=print):
     summary["paragraphs_replaced"] = len(repairs["paragraph_replace"])
     summary["sentences_inserted"] = sum(len(v) for v in repairs["sentence_insert"].values())
     summary["sentences_replaced"] = sum(len(v) for v in repairs["sentence_replace"].values())
+    summary["extra_humanised_sentences"] = sum(
+        1 for r in rows if r.get("issue_type") == "extra_humanised_sentence")
     content_words = 0
     net_words = 0
     body_net_words = 0
@@ -625,6 +886,20 @@ def _insert_paragraph(cur, source_el, anchor_before=None, anchor_after=None):
     raise ValueError("recovery anchor unavailable")
 
 
+def _replace_sentence(text, position, replacement):
+    spans = split_sentences(text)
+    if position >= len(spans):
+        return text
+    start, end = spans[position]
+    if replacement == "":
+        prefix = text[:start].rstrip()
+        suffix = text[end:].lstrip()
+        if prefix and suffix:
+            return prefix + " " + suffix
+        return prefix or suffix
+    return text[:start] + replacement + text[end:]
+
+
 def apply(base, cur, repairs, new_id, log=print):
     """Apply verified repairs to ``cur``. Existing humanised text is retained."""
     edits = []
@@ -657,11 +932,20 @@ def apply(base, cur, repairs, new_id, log=print):
             continue
         text = p.text
         for plan in sorted(plans, key=lambda x: x["position"], reverse=True):
-            cur_sents = _sentence_tuples(type("P", (), {"text": text})())
+            cur_sents = split_sentences(text)
             if plan["position"] >= len(cur_sents):
                 continue
-            s, e = split_sentences(text)[plan["position"]]
-            text = text[:s] + plan["original"] + text[e:]
+            replacement = plan["original"]
+            if replacement:
+                current_sents = [
+                    _norm(text[s:e]) for s, e in split_sentences(text)
+                ]
+                target = _norm(replacement)
+                if target in current_sents:
+                    target_position = current_sents.index(target)
+                    if target_position != plan["position"]:
+                        continue
+            text = _replace_sentence(text, plan["position"], replacement)
             edits.append(Edit(new_id(), p.section, p.idx, plan["position"],
                               "Dual-document recovery", "Semantic correction",
                               plan["current"], plan["original"], plan["current"], plan["original"],
@@ -717,13 +1001,15 @@ def summarise(rows):
 def validate(base, cur, rows):
     """Return a source-grounded final validation report for the saved document."""
     unresolved = [r for r in rows if r["outcome"] == "unresolved"]
+    source_unresolved = unresolved
     recovered = [r for r in rows if r["outcome"] in ("restored", "corrected")]
     issue_counts = Counter(r.get("issue_type", "none") for r in rows
                            if r.get("issue_type") != "none")
     return {
-        "status": "PASS" if not unresolved else "NEEDS_REVIEW",
+        "status": "PASS" if not source_unresolved else "NEEDS_REVIEW",
         "items": len(rows),
         "unresolved": len(unresolved),
+        "source_unresolved": len(source_unresolved),
         "recovered": len(recovered),
         "issue_counts": dict(issue_counts),
         "unresolved_rows": unresolved,

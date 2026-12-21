@@ -2,7 +2,9 @@
 import io
 import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 import urllib.error
 
@@ -15,7 +17,9 @@ from engine.anthropic_semantic import (  # noqa: E402
 from engine.semantic_recovery import (  # noqa: E402
     HeuristicFallbackProvider, LocalFlanRewriter, SemanticRecoveryPipeline,
     SemanticValidator, TARGET_PROMPT_STRUCTURED, TARGET_PROMPT_STRUCTURED_RETRY,
-    apply_minimal_edits, format_structured_instruction)
+    apply_minimal_edits, format_structured_instruction, recover_document)
+import engine.dual_document_recovery as DR  # noqa: E402
+import engine.refine_engine as E  # noqa: E402
 
 
 class MockResponse:
@@ -596,6 +600,113 @@ class SemanticPipelineTests(unittest.TestCase):
             self.assertFalse(valid, (original, damaged))
             valid, _ = validator.validate(original, original)
             self.assertTrue(valid, original)
+
+    def test_redundant_content_is_removed_without_local_rewriter(self):
+        class Provider:
+            def detect_batch(self, items):
+                return [{
+                    "id": items[0]["id"],
+                    "has_semantic_error": True,
+                    "issue_type": "redundant_content",
+                    "confidence": 0.99,
+                    "evidence": "no source counterpart",
+                    "correction_instruction": "Remove the unsupported sentence.",
+                    "preserve": [],
+                    "edits": [{
+                        "find": "There are, however, limitations.",
+                        "replace": "",
+                    }],
+                }]
+
+        class UnusedRewriter:
+            def rewrite(self, *args, **kwargs):
+                raise AssertionError("local rewriter should not run")
+
+        pipeline = SemanticRecoveryPipeline(
+            Provider(), UnusedRewriter(), SemanticValidator(), max_rewrites=2)
+        result = pipeline.process_pair(
+            "x", "", "There are, however, limitations.")
+        self.assertEqual(result["outcome"], "corrected")
+        self.assertEqual(result["candidate"], "")
+        self.assertEqual(result["method"], "minimal_edit")
+        self.assertEqual(pipeline.metrics["local_rewrites"], 0)
+
+    def test_detection_cache_reuses_structured_instruction(self):
+        class Provider:
+            def __init__(self):
+                self.calls = 0
+
+            def detect_batch(self, items):
+                self.calls += 1
+                return [{
+                    "id": items[0]["id"],
+                    "has_semantic_error": False,
+                    "issue_type": "none",
+                    "confidence": 1.0,
+                    "evidence": "no issue",
+                    "correction_instruction": "No change.",
+                    "preserve": [],
+                }]
+
+        provider = Provider()
+        pipeline = SemanticRecoveryPipeline(
+            provider, object(), SemanticValidator(), max_rewrites=0)
+        item = {"id": "x", "original": "The policy improves access.",
+                "damaged": "The policy improves access."}
+        pipeline.process_batch([item])
+        pipeline.process_batch([item])
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(pipeline.metrics["cache_hits"], 1)
+        self.assertEqual(pipeline.metrics["cache_misses"], 1)
+
+    def test_recover_document_marks_extra_sentence_for_removal(self):
+        class Provider:
+            def detect_batch(self, items):
+                rows = []
+                for item in items:
+                    if item["original"]:
+                        rows.append({
+                            "id": item["id"],
+                            "has_semantic_error": False,
+                            "issue_type": "none",
+                            "confidence": 1.0,
+                            "evidence": "no issue",
+                            "correction_instruction": "No change.",
+                            "preserve": [],
+                        })
+                    else:
+                        rows.append({
+                            "id": item["id"],
+                            "has_semantic_error": True,
+                            "issue_type": "redundant_content",
+                            "confidence": 0.99,
+                            "evidence": "no source counterpart",
+                            "correction_instruction": "Remove the unsupported sentence.",
+                            "preserve": [],
+                            "edits": [{"find": item["damaged"], "replace": ""}],
+                        })
+                return rows
+
+        tempdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tempdir, ignore_errors=True)
+        original = os.path.join(tempdir, "original.docx")
+        humanised = os.path.join(tempdir, "humanised.docx")
+        from docx import Document
+        d = Document()
+        d.add_paragraph("The policy improves access.")
+        d.save(original)
+        d = Document()
+        d.add_paragraph(
+            "The policy improves access. There are, however, limitations.")
+        d.save(humanised)
+        pipeline = SemanticRecoveryPipeline(
+            Provider(), object(), SemanticValidator(), max_rewrites=0)
+        rows, repairs, metrics = recover_document(
+            E.Docx(original), E.Docx(humanised), pipeline)
+        self.assertTrue(any(r["issue_type"] == "redundant_content"
+                            for r in rows))
+        self.assertTrue(repairs["sentence_replace"])
+        self.assertIn((0, 1), metrics["protected_locations"])
 
 
 if __name__ == "__main__":

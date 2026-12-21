@@ -1048,6 +1048,8 @@ class Backends:
                 provider = AnthropicSemanticProvider(
                     max_retries=int(os.getenv("ANTHROPIC_MAX_RETRIES", "5")),
                     batch_size=int(os.getenv("SEMANTIC_BATCH_SIZE", "8")),
+                    max_parallel_requests=int(
+                        os.getenv("ANTHROPIC_MAX_PARALLEL_REQUESTS", "4")),
                 )
                 try:
                     available = provider.verify_model_availability()
@@ -2225,7 +2227,6 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             corrected_paras[p.idx] = p.text
     ctx["cit_style"] = cit_style
     ctx["cit_corrected_paras"] = corrected_paras
-    ctx["cit_corrected_paras"] = corrected_paras
 
     # --------------------------- Phase A: rules + grammar tool -------------------------------
     jobs = []
@@ -2859,8 +2860,10 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     # Compare the uploaded source with the actual saved DOCX, not the in-memory document.
     # This catches losses introduced during writeback or trimming.
     repaired_doc = Docx(out_docx)
+    n_edits_before_restore = len(edits)
     citation_restorations = restore_missing_intext_citations(
         repaired_doc, source_citations, source_sections, cfg, edits, new_id, suffix_plan, log)
+    recovery_edits = list(edits[n_edits_before_restore:]) if citation_restorations else []
     if citation_restorations:
         # Keep the in-memory document used by later compliance/reporting in sync
         # with the repaired saved document.
@@ -2882,14 +2885,27 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     # happen where the matched humanised sentence carries the same claim.
     recovery = None
     dual_recovery = None
+    semantic_recovery_changed = False
     if baseline_path:
         from engine import citation_recovery as CR
         base_doc = Docx(baseline_path)
         cur_doc = Docx(out_docx)
+        try:
+            from . import dual_document_recovery as _DRG
+        except ImportError:
+            import dual_document_recovery as _DRG
+        role_verdict = _DRG.check_role_direction(base_doc, cur_doc, backends.st)
+        if role_verdict["reversed"]:
+            # Fail closed: the baseline is treated as the authoritative original. An input that is
+            # richer than the baseline means the two files were supplied the wrong way round.
+            raise ValueError("document roles appear reversed: the baseline (original) is shorter in "
+                             "content than the humanised input; supply the raw document as the "
+                             "baseline and the humanised document as the input")
         rec_rows, rec_repairs, rec_total = CR.analyse(base_doc, cur_doc, backends.st, log)
         rec_edits, rec_words, rec_changed = CR.apply(base_doc, cur_doc, rec_repairs, new_id, log)
         if rec_changed:
             edits.extend(rec_edits)
+            recovery_edits.extend(rec_edits)
             rec_xml = etree.tostring(cur_doc.root, xml_declaration=True, encoding="UTF-8", standalone=True)
             with zipfile.ZipFile(out_docx, "w") as zout:
                 for zi in cur_doc.zin.infolist():
@@ -2908,6 +2924,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             import dual_document_recovery as DR
         cur_doc = Docx(out_docx)
         semantic_recovery_report = None
+        protected_locations = []
         if getattr(backends, "semantic_pipeline", None) is not None:
             try:
                 try:
@@ -2915,11 +2932,14 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                 except ImportError:
                     import semantic_recovery as SR
                 semantic_rows, semantic_repairs, semantic_metrics = SR.recover_document(
-                    base_doc, cur_doc, backends.semantic_pipeline)
+                    base_doc, cur_doc, backends.semantic_pipeline, backends.st)
+                protected_locations = semantic_metrics.get("protected_locations", [])
                 semantic_edits, semantic_changed = DR.apply(
                     base_doc, cur_doc, semantic_repairs, new_id, log)
+                semantic_recovery_changed = bool(semantic_changed)
                 if semantic_changed:
                     edits.extend(semantic_edits)
+                    recovery_edits.extend(semantic_edits)
                     cur_doc.paras = []
                     cur_doc._classify()
                     semantic_xml = etree.tostring(
@@ -2933,6 +2953,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                             )
                             zout.writestr(zi, data)
                     cur_doc = Docx(out_docx)
+                    doc = cur_doc
                 provider = getattr(backends, "semantic_provider", None)
                 semantic_recovery_report = dict(
                     rows=semantic_rows,
@@ -2957,10 +2978,13 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                     error="semantic recovery unavailable: %s" % str(e)[:120],
                     paragraphs_changed=0,
                 )
-        dual_rows, dual_repairs, dual_summary = DR.analyse(base_doc, cur_doc, backends.st, log)
+        dual_rows, dual_repairs, dual_summary = DR.analyse(
+            base_doc, cur_doc, backends.st, log,
+            protected_locations=protected_locations)
         dual_edits, dual_changed = DR.apply(base_doc, cur_doc, dual_repairs, new_id, log)
         if dual_changed:
             edits.extend(dual_edits)
+            recovery_edits.extend(dual_edits)
             cur_doc.paras = []
             cur_doc._classify()
             dual_xml = etree.tostring(cur_doc.root, xml_declaration=True, encoding="UTF-8", standalone=True)
@@ -3044,26 +3068,41 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
     flags = build_flags(doc, jobs, cfg, backends, variant)
 
     # --------------------------- Integrity + report -------------------------------------------
+    semantic_recovery_changed = bool(
+        semantic_recovery_changed
+        or (dual_recovery and dual_recovery.get("semantic_recovery")
+            and dual_recovery["semantic_recovery"].get("paragraphs_changed"))
+    )
+    recovery_mode = bool(
+        semantic_recovery_changed
+        or (dual_recovery and dual_recovery["paragraphs_changed"])
+    )
+    recovered_words = (
+        dual_recovery["summary"].get("recovered_body_net_words", 0)
+        if dual_recovery else 0
+    )
+    if semantic_recovery_changed:
+        recovered_words = body_count_of_docx(out_docx) - body_count_of_docx(in_path)
     integrity = verify_integrity(
         in_path, out_docx, doc, cfg, trim["removed"], ctx.get("cit_corrected_paras"), trim,
-        recovery_mode=bool(dual_recovery and dual_recovery["paragraphs_changed"]),
+        recovery_mode=recovery_mode,
         baseline_path=baseline_path,
-        recovered_words=(dual_recovery["summary"].get("recovered_body_net_words", 0)
-                         if dual_recovery else 0))
+        recovered_words=recovered_words)
     if dual_recovery and dual_recovery.get("final_validation"):
         fv = dual_recovery["final_validation"]
         integrity.append(dict(
             check="Final original -> humanised -> saved DOCX inspection",
-            passed=fv["summary"].get("unresolved", 0) == 0,
+            passed=fv["validation"].get("status") == "PASS",
             detail="saved DOCX re-opened; %d unresolved item(s), %d preserved, %d restored, %d corrected"
                    % (fv["summary"].get("unresolved", 0),
                       fv["summary"].get("preserved", 0),
                       fv["summary"].get("restored", 0),
                       fv["summary"].get("corrected", 0))))
     # Task 7 read-back: every applied sentence must be present in the saved DOCX, so the report matches the file.
-    readback = final_readback_check(out_docx, jobs + opener_only)
+    readback = final_readback_check(out_docx, jobs + opener_only, recovery_edits)
     integrity.append(readback)
     integrity.append(final_citation_structure_check(saved_doc))
+    edits = _final_applied_edits(out_docx, edits)
     ref_rows, ref_note = None, ""
     ref_paras_txt = [p.text for p in doc.paras if p.kind == "reference" and len(p.text.split()) > 4]
     if cfg.check_references and ref_paras_txt:
@@ -3253,23 +3292,81 @@ def final_citation_structure_check(doc):
                        (len(malformed), len(duplicates)), malformed=malformed, duplicates=duplicates)
 
 
-def final_readback_check(out_docx, jobs):
+def _normalise_readback_text(text):
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _edit_location_key(edit):
+    if (getattr(edit, "label", "") or "").lower() == "missing paragraph restored":
+        return ("paragraph", edit.id)
+    return ("sentence", edit.para, edit.sent)
+
+
+def _final_applied_edits(out_docx, edits):
+    """Keep only the latest applied edit at each final sentence location."""
+    from docx import Document as _Doc
+    body = _normalise_readback_text(
+        "\n".join(p.text for p in _Doc(out_docx).paragraphs))
+    latest = {}
+    retained = []
+    for edit in edits:
+        if edit.status != "Applied":
+            retained.append(edit)
+            continue
+        after = _normalise_readback_text(edit.after)
+        before = _normalise_readback_text(getattr(edit, "before", ""))
+        present = after in body if after else bool(before and before not in body)
+        if not present:
+            continue
+        key = _edit_location_key(edit)
+        current = latest.get(key)
+        if current is None or edit.id > current.id:
+            latest[key] = edit
+    retained.extend(latest.values())
+    return sorted(retained, key=lambda edit: edit.id)
+
+
+def final_readback_check(out_docx, jobs, recovery_edits=None):
     """Task 7: reopen the saved DOCX and confirm each sentence that carries an applied edit is present in it,
     using the sentence's FINAL text (after citation, rule, opener, model and trim stages). Sentences deleted by the
-    word-limit trim are excluded: their removal is reported in the Changes sheet."""
+    word-limit trim are excluded: their removal is reported in the Changes sheet. Recorded recovery edits (citation
+    recovery, dual-document recovery) are checked the same way, so the read-back covers every deliberate repair."""
     from docx import Document as _Doc
     text = "\n".join(p.text for p in _Doc(out_docx).paragraphs)
-    norm = lambda s: re.sub(r"\s+", " ", s).strip()
+    norm = _normalise_readback_text
     body = norm(text)
-    targets = [j for j in jobs if not j.deleted and any(e.status == "Applied" for e in j.edits) and j.final.strip()]
-    missing = [j for j in targets if norm(j.final) not in body]
+    recovery_edits = [
+        e for e in (recovery_edits or [])
+        if e.status == "Applied"
+        and ((e.after or "").strip() or (getattr(e, "before", "") or "").strip())
+    ]
+    latest_recovery_by_location = {}
+    for edit in recovery_edits:
+        latest_recovery_by_location[(edit.para, edit.sent)] = edit
+    recovery_edits = list(latest_recovery_by_location.values())
+    superseded_locations = set(latest_recovery_by_location)
+    targets = [
+        j for j in jobs
+        if not j.deleted
+        and any(e.status == "Applied" for e in j.edits)
+        and j.final.strip()
+        and (j.pi, j.si) not in superseded_locations
+    ]
+    missing = [norm(j.final) for j in targets if norm(j.final) not in body]
+    for e in recovery_edits:
+        targets.append(e)
+        after = norm(e.after)
+        before = norm(getattr(e, "before", ""))
+        found = after in body if after else bool(before and before not in body)
+        if not found:
+            missing.append(after or before)
     return dict(check="Every applied correction is present in the saved DOCX (read-back, final sentence text)",
                 passed=not missing,
                 detail="%d of %d corrected sentences found in the saved file" % (len(targets) - len(missing), len(targets)))
 
 
 def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, corrected_paras=None, trim=None,
-                     recovery_mode=False, baseline_path=None, recovered_words=0):
+                     recovery_mode=False, baseline_path=None, recovered_words=0, recovery_edits=None):
     res = []
     corrected_paras = corrected_paras or {}
     zo, zn = zipfile.ZipFile(orig_path), zipfile.ZipFile(new_path)

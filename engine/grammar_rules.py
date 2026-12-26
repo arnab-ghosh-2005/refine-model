@@ -17,6 +17,7 @@ SINGULAR_SUBJECT_NOUNS = {
     "intervention", "tool", "platform", "survey", "analysis", "framework", "review", "interface",
     "method", "approach", "evaluation", "result", "finding", "research", "government", "council",
     "institution", "college", "school", "company", "firm", "authority", "board", "committee",
+    "supervisor", "employee", "participant", "student", "author",
     "table", "figure", "chart", "graph", "report", "paper", "article", "book", "question",
 }
 
@@ -24,7 +25,8 @@ SINGULAR_SUBJECT_NOUNS = {
 PLURAL_SUBJECT_NOUNS = {
     "results", "findings", "pilots", "systems", "studies", "universities", "teams", "policies",
     "tables", "figures", "charts", "analyses", "participants", "students", "staff", "data",
-    "resources", "services", "outcomes", "measures", "trials",
+    "resources", "services", "outcomes", "measures", "trials", "companies",
+    "employees", "managers", "supervisors", "authors",
 }
 
 # Verb pairs: the form used with a singular subject ("has", "shows", ...) and with a plural subject.
@@ -50,6 +52,64 @@ _COMPOUND_RX = re.compile(
     r"\b(?P<det>The|the)\s+(?P<a>[A-Za-z][A-Za-z\-]*)\s+and\s+(?P<b>[A-Za-z][A-Za-z\-]*)\s+"
     r"(?P<verb>has|have|shows|show|presents|present|indicates|indicate|reduces|reduce|is|are)\b")
 
+_BARE_SUBJECT_RX = re.compile(
+    r"\b(?P<noun>companies|employees|managers|supervisors|participants|"
+    r"students|staff|authors|systems|policies|departments|teams|studies|"
+    r"results|findings|services|outcomes|measures|trials)\s+"
+    r"(?P<verb>has|have|shows|show|presents|present|indicates|indicate|"
+    r"reduces|reduce|is|are|was|were|implements|implement|uses|use|"
+    r"reports|report|requires|require|does|do)\b")
+
+_INTERVENING_SUBJECT_RX = re.compile(
+    r"\b(?P<noun>outcomes|findings|results|studies|employees|participants|"
+    r"students|staff|data|companies|managers|supervisors|authors)\s+"
+    r"(?:[A-Za-z0-9][A-Za-z0-9\-]*\s+){0,4}"
+    r"(?P<verb>does|do|is|are|was|were)\b")
+
+_PAST_TENSE_SUBJECT_RX = re.compile(
+    r"\b(?P<det>A|a|An|an|The|the|This|this|That|that)\s+"
+    r"(?P<noun>[A-Za-z][A-Za-z\-]*)\s+"
+    r"(?P<verb>send|do|choose)\b")
+_PAST_TENSE_SUBJECT_TARGET = {"send": "sent", "do": "did", "choose": "chose"}
+
+# Relative-clause subject-verb agreement: a plural human/actor head noun followed by "who/that"
+# and a finite singular verb ("workers who sets", "managers who investigates"). Only closed noun
+# and verb sets, so the rule stays narrow and cannot touch a valid sentence.
+_RELATIVE_PLURAL_NOUNS = {
+    "workers", "employees", "managers", "supervisors", "participants", "students",
+    "staff", "authors", "people", "analysts", "researchers", "teams", "companies",
+    "organisations", "organizations", "departments", "respondents",
+}
+_RELATIVE_PLURAL_VERB_TARGET = {
+    "sets": "set", "feels": "feel", "chooses": "choose", "investigates": "investigate",
+    "implements": "implement", "sends": "send", "requires": "require",
+    "reports": "report", "shows": "show", "makes": "make", "uses": "use",
+    "has": "have", "does": "do", "is": "are", "was": "were",
+    "receives": "receive", "works": "work", "needs": "need", "wants": "want",
+    "knows": "know", "thinks": "think", "takes": "take", "gets": "get",
+    "gives": "give", "finds": "find", "keeps": "keep", "leaves": "leave",
+    "behaves": "behave", "responds": "respond",
+}
+_RELATIVE_SUBJECT_RX = re.compile(
+    r"\b(?P<noun>" + "|".join(sorted(_RELATIVE_PLURAL_NOUNS, key=len, reverse=True)) +
+    r")\s+(?:who|that)\s+(?P<verb>[A-Za-z]+)\b", re.I)
+
+
+def relative_clause_agreement(s):
+    """Correct a finite singular verb after a plural relative-clause subject: 'workers who sets'."""
+    out = []
+    for m in _RELATIVE_SUBJECT_RX.finditer(s or ""):
+        noun = m.group("noun").lower()
+        verb = m.group("verb").lower()
+        if noun not in _RELATIVE_PLURAL_NOUNS:
+            continue
+        target = _RELATIVE_PLURAL_VERB_TARGET.get(verb)
+        if target is None:
+            continue
+        out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
+                    "Subject-verb agreement (relative clause plural subject)"))
+    return out
+
 
 def _match_case(src, dst):
     return dst[:1].upper() + dst[1:] if src[:1].isupper() else dst
@@ -60,7 +120,10 @@ _DISTRIB_RX = re.compile(
     r"(?:[A-Za-z][A-Za-z\-]*\s+)?(?P<noun>[A-Za-z][A-Za-z\-]*s)\s+(?P<verb>were|are)\b")
 
 
-_DISTRIB_PREFIX_RX = re.compile(r"\b(?:Each|each|Every|every|Neither|neither|Either|either)(?:\s+one)?\s+of\s+$")
+_DISTRIB_PREFIX_RX = re.compile(
+    r"\b(?:Each|each|Every|every|Neither|neither|Either|either)"
+    r"(?:\s+one)?\s+of\s+(?:(?:the|these|those|our|their)\s+)?$"
+)
 
 
 _PREP_BEFORE_NOUN_RX = re.compile(
@@ -117,7 +180,43 @@ def subject_verb_agreement(s):
             out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
                         "Subject-verb agreement (distributive subject: each/every/neither/either of)"))
     out.extend(compound_plural_subject(s))
-    return out
+    out.extend(relative_clause_agreement(s))
+    for m in _BARE_SUBJECT_RX.finditer(s):
+        noun = m.group("noun").lower()
+        verb = m.group("verb").lower()
+        if _DISTRIB_PREFIX_RX.search(s[:m.start("noun")]):
+            continue
+        if noun in PLURAL_SUBJECT_NOUNS and verb in SINGULAR_FORMS:
+            target = VERB_SINGULAR_PLURAL[verb]
+            out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
+                        "Subject-verb agreement (bare plural subject)"))
+        elif noun in PLURAL_SUBJECT_NOUNS and verb == "implements":
+            out.append((m.start("verb"), m.end("verb"), "implement",
+                        "Subject-verb agreement (bare plural subject)"))
+        elif noun in PLURAL_SUBJECT_NOUNS and verb == "does":
+            out.append((m.start("verb"), m.end("verb"), "do",
+                        "Subject-verb agreement (bare plural subject)"))
+    for m in _INTERVENING_SUBJECT_RX.finditer(s):
+        noun = m.group("noun").lower()
+        verb = m.group("verb").lower()
+        if _DISTRIB_PREFIX_RX.search(s[:m.start("noun")]):
+            continue
+        if noun in PLURAL_SUBJECT_NOUNS and verb in ("does", "is", "was"):
+            target = "do" if verb == "does" else (
+                "are" if verb == "is" else "were")
+            out.append((m.start("verb"), m.end("verb"), target,
+                        "Subject-verb agreement (plural subject with modifier)"))
+    for m in _PAST_TENSE_SUBJECT_RX.finditer(s):
+        noun = m.group("noun").lower()
+        if noun in SINGULAR_SUBJECT_NOUNS:
+            verb = m.group("verb").lower()
+            target = _PAST_TENSE_SUBJECT_TARGET[verb]
+            out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
+                        "Past-tense subject-verb agreement"))
+    dedup = {}
+    for start, end, replacement, label in out:
+        dedup[(start, end)] = (start, end, replacement, label)
+    return list(dedup.values())
 
 
 # Compound subject with a plural noun phrase, no determiner: "Skills gaps and resource constraints is examples".
@@ -337,6 +436,161 @@ def article_correction(s):
     return out
 
 
+_MODAL_VERB_MAP = {
+    "feels": "feel", "chose": "choose", "investigates": "investigate",
+    "implements": "implement", "sends": "send", "requires": "require",
+    "reports": "report", "shows": "show", "makes": "make", "uses": "use",
+    "has": "have", "is": "be", "was": "be", "are": "be", "were": "be",
+}
+_MODAL_RX = re.compile(
+    r"\b(?P<modal>can|could|may|might|must|should|would|will|shall)\s+"
+    r"(?P<verb>feels|chose|investigates|implements|sends|requires|reports|"
+    r"shows|makes|uses|has|is|was|are|were)\b",
+    re.I,
+)
+
+
+def modal_verb_agreement(s):
+    """Correct a finite verb that follows a modal verb: 'could feels' -> 'could feel'."""
+    out = []
+    for m in _MODAL_RX.finditer(s):
+        verb = m.group("verb").lower()
+        target = _MODAL_VERB_MAP[verb]
+        out.append((m.start("verb"), m.end("verb"), _match_case(m.group("verb"), target),
+                    "Modal verb: base form required after '%s'" % m.group("modal")))
+    return out
+
+
+_POSSESSIVE_NOUNS = {
+    "manager", "employee", "supervisor", "author", "participant", "student",
+    "system", "policy", "department", "company", "firm", "organisation",
+    "organization", "team", "study", "result", "finding", "intervention",
+    "service", "platform", "model", "report", "paper", "article", "book",
+    "programme", "program", "project",
+}
+_POSSESSIVE_RX = re.compile(
+    r"\b(?P<noun>[A-Za-z]+)s\s+(?P<next>[A-Za-z]+)",
+)
+_POSSESSIVE_FOLLOW_NOUNS = {
+    "behaviour", "behavior", "work", "policy", "response", "recovery",
+    "role", "wellbeing", "health", "data", "performance", "schedule",
+    "handling", "communication", "information", "choice", "choices",
+    "request", "requests", "message", "messages",
+}
+
+
+def possessive_apostrophe(s):
+    """Add a singular possessive apostrophe for known nouns: 'managers behaviour'."""
+    out = []
+    for m in _POSSESSIVE_RX.finditer(s):
+        noun = m.group("noun").lower()
+        if noun not in _POSSESSIVE_NOUNS:
+            continue
+        if m.group("next").lower() not in _POSSESSIVE_FOLLOW_NOUNS:
+            continue
+        replacement = _match_case(m.group("noun"), noun + "'s")
+        out.append((m.start("noun"), m.end("noun") + 1, replacement,
+                    "Possessive apostrophe: '%s's'" % noun))
+    return out
+
+
+_COMMON_SPELLING = {
+    "distiction": "distinction",
+    "assignd": "assigned",
+    "sumarised": "summarised",
+    "recieves": "receives",
+    "evidense": "evidence",
+    "previuos": "previous",
+    "emergancy": "emergency",
+    "seperately": "separately",
+    "occurence": "occurrence",
+    "definate": "definite",
+    "adress": "address",
+    "begining": "beginning",
+    "comitted": "committed",
+    "existance": "existence",
+    "independant": "independent",
+    "maintainance": "maintenance",
+    "neccessary": "necessary",
+    "publically": "publicly",
+    "recomend": "recommend",
+    "succesful": "successful",
+    "treshold": "threshold",
+    "transfered": "transferred",
+    "usefull": "useful",
+    "wierd": "weird",
+    "writting": "writing",
+}
+_COMMON_SPELLING_RX = re.compile(
+    r"\b(" + "|".join(sorted(_COMMON_SPELLING, key=len, reverse=True)) + r")\b",
+    re.I,
+)
+
+
+def common_spelling(s):
+    """Correct a closed set of frequent academic-prose spelling mistakes."""
+    out = []
+    for m in _COMMON_SPELLING_RX.finditer(s):
+        source = m.group(0)
+        target = _COMMON_SPELLING[source.lower()]
+        out.append((m.start(), m.end(), _match_case(source, target),
+                    "Common spelling: '%s' -> '%s'" % (source, target)))
+    return out
+
+
+def look_at_if(s):
+    """Correct the malformed construction 'look at if' -> 'look at how'."""
+    out = []
+    for m in re.finditer(r"\blook\s+at\s+if,\s*and\s+how,\s*", s, re.I):
+        out.append((m.start(), m.end(), "look at how ",
+                    "Grammar: 'look at if, and how' -> 'look at how'"))
+        return out
+    for m in re.finditer(r"\blook\s+at\s+if\b", s, re.I):
+        out.append((m.start(), m.end(), "look at how",
+                    "Grammar: 'look at if' -> 'look at how'"))
+    return out
+
+
+def look_at_how_comma(s):
+    """Remove a comma after 'look at how': 'look at how, setting' -> 'look at how setting'."""
+    out = []
+    for m in re.finditer(r"\blook\s+at\s+how,\s+", s, re.I):
+        out.append((m.start(), m.end(), "look at how ",
+                    "Grammar: comma removed after 'look at how'"))
+    return out
+
+
+_PAST_TENSE_NUMBER_RX = re.compile(
+    r"\b(?P<number>\d+(?:\.\d+)?)\s+(?P<done>done)\b",
+    re.I,
+)
+
+
+def past_tense_number(s):
+    """Correct a bare past-tense construction: '16 done' -> '16 did'."""
+    out = []
+    for m in _PAST_TENSE_NUMBER_RX.finditer(s):
+        out.append((m.start("done"), m.end("done"), "did",
+                    "Past-tense number construction: 'done' -> 'did'"))
+    return out
+
+
+_THERE_WERE_EVIDENCE_RX = re.compile(
+    r"\bthere\s+were\s+(?P<modifier>limited\s+)?evidence\b",
+    re.I,
+)
+
+
+def there_were_evidence(s):
+    """Correct 'there were limited evidence' -> 'there was limited evidence'."""
+    out = []
+    for m in _THERE_WERE_EVIDENCE_RX.finditer(s):
+        replacement = "there was " + (m.group("modifier") or "") + "evidence"
+        out.append((m.start(), m.end(), _match_case(m.group(0), replacement),
+                    "Subject-verb agreement: 'there was' with uncountable evidence"))
+    return out
+
+
 def decimal_join(s):
     """Join a number split by a space after its point: '2. 5 minutes' -> '2.5 minutes'.
 
@@ -471,6 +725,17 @@ def grammar_error_types(s):
                                if m.group(1).lower() not in {"had", "that", "is", "can", "very", "so", "no"}])
     c["space_before_punctuation"] += len(_SPACE_BEFORE_PUNCT_RX.findall(s))
     c["double_punctuation"] += len(_DOUBLE_PUNCT_RX.findall(s))
+    c["modal_verb"] += len(modal_verb_agreement(s))
+    c["possessive_apostrophe"] += len(possessive_apostrophe(s))
+    c["common_spelling"] += len(common_spelling(s))
+    c["subject_verb"] += len(subject_verb_agreement(s))
+    c["look_at_if"] += len(look_at_if(s))
+    c["look_at_how_comma"] += len(look_at_how_comma(s))
+    c["past_tense_subject"] += len(
+        [m for m in _PAST_TENSE_SUBJECT_RX.finditer(s)
+         if m.group("noun").lower() in SINGULAR_SUBJECT_NOUNS])
+    c["past_tense_number"] += len(past_tense_number(s))
+    c["there_were_evidence"] += len(there_were_evidence(s))
     return c
 
 
@@ -492,6 +757,25 @@ def error_occurrences(s):
         occ.add(("space_before_punctuation", m.group(0).strip()))
     for m in _DOUBLE_PUNCT_RX.finditer(s or ""):
         occ.add(("double_punctuation", m.group(0)))
+    for m in modal_verb_agreement(s or ""):
+        occ.add(("modal_verb", m[3]))
+    for m in possessive_apostrophe(s or ""):
+        occ.add(("possessive_apostrophe", m[3]))
+    for m in common_spelling(s or ""):
+        occ.add(("common_spelling", m[3]))
+    for m in look_at_if(s or ""):
+        occ.add(("look_at_if", m[3]))
+    for m in look_at_how_comma(s or ""):
+        occ.add(("look_at_how_comma", m[3]))
+    for m in _PAST_TENSE_SUBJECT_RX.finditer(s or ""):
+        if m.group("noun").lower() in SINGULAR_SUBJECT_NOUNS:
+            occ.add(("past_tense_subject", m.group("verb").lower()))
+    for m in past_tense_number(s or ""):
+        occ.add(("past_tense_number", m[3]))
+    for m in there_were_evidence(s or ""):
+        occ.add(("there_were_evidence", m[3]))
+    for m in subject_verb_agreement(s or ""):
+        occ.add(("subject_verb", m[3]))
     return occ
 
 
@@ -544,6 +828,16 @@ def residual_agreement_errors(s):
         noun, verb = m.group("noun").lower(), m.group("verb").lower()
         if noun in SINGULAR_SUBJECT_NOUNS and verb in PLURAL_FORMS:
             n += 1
+    for m in _BARE_SUBJECT_RX.finditer(s):
+        noun, verb = m.group("noun").lower(), m.group("verb").lower()
+        if noun in PLURAL_SUBJECT_NOUNS and (
+                verb in SINGULAR_FORMS
+                or verb in ("implements", "does")):
+            n += 1
+    for m in _INTERVENING_SUBJECT_RX.finditer(s):
+        noun, verb = m.group("noun").lower(), m.group("verb").lower()
+        if noun in PLURAL_SUBJECT_NOUNS and verb in ("does", "is", "was"):
+            n += 1
         elif noun in PLURAL_SUBJECT_NOUNS and verb in SINGULAR_FORMS:
             n += 1
     for m in _COMPOUND_PLURAL_RX.finditer(s):
@@ -552,6 +846,12 @@ def residual_agreement_errors(s):
             n += 1
     n += len(_BARE_S_AFTER_PLURAL_AUX_RX.findall(s))
     n += len(_ADJ_FOR_ADV_RX.findall(s))
+    n += len(relative_clause_agreement(s))
+    n += len([
+        m for m in _PAST_TENSE_SUBJECT_RX.finditer(s)
+        if m.group("noun").lower() in SINGULAR_SUBJECT_NOUNS
+    ])
+    n += len(past_tense_number(s))
     return n
 
 

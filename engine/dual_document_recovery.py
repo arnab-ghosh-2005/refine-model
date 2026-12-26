@@ -25,6 +25,8 @@ BODY_WORD_KINDS = {"body", "short", "caption"}
 OUTCOMES = ("preserved", "restored", "corrected", "unresolved")
 # Minimum gap between the best and second-best candidate sentence. Smaller gaps are ambiguous.
 MATCH_MARGIN = 0.05
+# Minimum paraphrase-alignment score (lexical ratio blended with symmetric content-word coverage).
+PARAPHRASE_MATCH_THRESHOLD = 0.22
 PARAPHRASE_EQUIVALENTS = (
     {"offers", "provides", "gives"},
     {"reviews", "examines", "assesses", "considers"},
@@ -120,21 +122,33 @@ def _sentence_initial(text, pos):
 
 
 def _proper_names(text):
-    """Named entities. Sentence-initial single words are ordinary capitalisation, not names."""
+    """Named entities. Leading articles are stripped so "The Norwich transport authority"
+    still yields a name, while sentence-initial single words remain ordinary capitalisation."""
     clean = _strip_citations(text)
     names = set()
     for m in PROPER_RE.finditer(clean):
         value = m.group(0)
-        if value in ENTITY_STOPWORDS or value.startswith(("The ", "A ", "An ")):
+        stripped = re.sub(r"^(?:The|A|An)\s+", "", value)
+        if not stripped or stripped in ENTITY_STOPWORDS:
             continue
-        if " " not in value and _sentence_initial(clean, m.start()):
+        if " " not in stripped and value == stripped and _sentence_initial(clean, m.start()):
             continue
-        names.add(value)
+        names.add(stripped)
     return names
 
 
+RESP_ACTOR_RE = re.compile(
+    r"(?:^|(?<=[.!?;]))\s*(?:(?:The|A|An)\s+)?"
+    r"([A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*){0,5}?)\s+"
+    r"(?:is|are|was|were|has been|have been)\s+"
+    r"(?:responsible for|tasked with|accountable for|in charge of)\b",
+    re.I)
+
+
 def _responsibility_phrases(text):
-    return {_norm(m.group(1)) for m in RESPONSIBILITY_RE.finditer(text)}
+    phrases = {_norm(m.group(1)) for m in RESPONSIBILITY_RE.finditer(text)}
+    phrases.update(_norm(m.group(1)) for m in RESP_ACTOR_RE.finditer(text))
+    return phrases
 
 
 def _technical_terms(text):
@@ -163,20 +177,62 @@ def _technical_terms_are_equivalent(original, current):
     return bool(pairs) and all(left and right for left, right in pairs)
 
 
-def _citation_identity(text):
-    identities = set()
-    for m in re.finditer(
-            r"\b([A-Z][A-Za-z]+(?:\s+et al\.?)?)\s*\(\s*((?:19|20)\d{2}[a-z]?)\)",
-            text):
-        identities.add((m.group(1).lower().replace(" ", ""), m.group(2).lower()))
+_CIT_AUTHOR_CORE = (r"[A-Z][A-Za-z'’\-]+(?:\s+(?:and|&|[A-Z][A-Za-z'’\-]+)){0,4}"
+                    r"(?:\s+et\s+al\.?)?")
+_CIT_YEAR = r"(?:19|20)\d{2}[a-z]?"
+_CIT_NARR_RE = re.compile(r"\b(" + _CIT_AUTHOR_CORE + r")\s*\(\s*(" + _CIT_YEAR + r")\s*\)")
+_CIT_PART_RE = re.compile(r"(" + _CIT_AUTHOR_CORE + r")\s*,\s*(" + _CIT_YEAR + r")")
+_AUTHOR_LEAD_RE = re.compile(r"^(?:The|A|An|In|By|From|Per|As|According)\s+(?=[A-Z])")
+
+
+def _citation_authors(phrase):
+    """Split an author phrase ("Smith and Jones", "Home Office") into individual author names."""
+    phrase = _AUTHOR_LEAD_RE.sub("", phrase.strip())
+    phrase = re.sub(r"\s+et\s+al\.?$", "", phrase)
+    return [name.strip() for name in re.split(r"\s+(?:and|&)\s+", phrase) if name.strip()]
+
+
+def _citation_entries(text):
+    """(author, base year) pairs for narrative and parenthetical author-year citations.
+
+    Multi-word organisational authors are kept whole, and year suffixes are ignored, so
+    ``(Home Office, 2026c)`` and ``Home Office (2026)`` describe the same source.
+    """
+    entries = []
+    for m in _CIT_NARR_RE.finditer(text):
+        entries.extend((a, m.group(2)[:4]) for a in _citation_authors(m.group(1)))
     for m in re.finditer(r"\(([^()]*(?:19|20)\d{2}[a-z]?[^()]*)\)", text):
         for part in m.group(1).split(";"):
-            c = re.search(
-                r"([A-Z][A-Za-z]+(?:\s+et al\.?)?)\s*,\s*((?:19|20)\d{2}[a-z]?)",
-                part)
+            c = _CIT_PART_RE.search(part)
             if c:
-                identities.add((c.group(1).lower().replace(" ", ""), c.group(2).lower()))
-    return identities
+                entries.extend((a, c.group(2)[:4]) for a in _citation_authors(c.group(1)))
+    return entries
+
+
+def _citation_identity(text):
+    return {(a.lower().replace(" ", ""), y) for a, y in _citation_entries(text)}
+
+
+def _lost_citation_attributions(original, current):
+    """Source authors whose year is still present in ``current`` but no longer attached to it.
+
+    Example: "(Home Office, 2026c)" becomes "according to Home Office records (2026c)"; the
+    author moves into narrative and the bare year no longer identifies the source.
+    """
+    current_ids = _citation_identity(current)
+    current_years = set(re.findall(r"(?:19|20)\d{2}", current))
+    outside = re.sub(r"\([^()]*\)", " ", current)
+    lost = []
+    for author, year in _citation_entries(original):
+        key = (author.lower().replace(" ", ""), year)
+        if key in current_ids or year not in current_years:
+            continue
+        if any(y == year and (a.endswith(key[0]) or key[0].endswith(a))
+               for a, y in current_ids):
+            continue
+        if re.search(r"\b%s\b" % re.escape(author), outside, re.I):
+            lost.append(key)
+    return lost
 
 
 def _leading_and_removed(original, current):
@@ -289,6 +345,12 @@ def _semantic_issue_details(original, current):
     damaged_citations = _citation_identity(current)
     if original_citations and original_citations == damaged_citations:
         return None
+    lost_attributions = _lost_citation_attributions(original, current)
+    if lost_attributions:
+        return dict(issue_type="citation_attribution_changed",
+                    reason="citation attribution changed", confidence=0.96,
+                    evidence="source citation %s no longer attached to its year in current text"
+                             % sorted(lost_attributions))
     if _leading_and_removed(original, current):
         return None
 
@@ -313,8 +375,9 @@ def _semantic_issue_details(original, current):
                     evidence="original negation %s; current negation %s"
                              % (sorted(o_neg), sorted(c_neg)))
 
-    o_words = Counter(w.lower() for w in _words(original) if w.lower() in STRENGTH_WORDS)
-    c_words = Counter(w.lower() for w in _words(current) if w.lower() in STRENGTH_WORDS)
+    # Compare qualifiers by paraphrase group, so "reduces"/"decreases" is not a modality change.
+    o_words = Counter(_canon(w.lower()) for w in _words(original) if w.lower() in STRENGTH_WORDS)
+    c_words = Counter(_canon(w.lower()) for w in _words(current) if w.lower() in STRENGTH_WORDS)
     if o_words != c_words:
         if (re.search(r"\bbefore\b", original, re.I)
                 and re.search(r"\bprior to\b", current, re.I)):
@@ -601,6 +664,54 @@ def check_role_direction(base, cur, st=None):
     }
 
 
+def _content_stems(text):
+    """Stemmed content words, so paraphrase wording that shares a root still aligns."""
+    stems = []
+    for word in _words(text):
+        if word in CONTENT_STOPWORDS:
+            continue
+        for suffix in ("ing", "ies", "ied", "ed", "es", "ly", "s"):
+            if len(word) > len(suffix) + 2 and word.endswith(suffix):
+                word = word[:-len(suffix)]
+                break
+        stems.append(word)
+    return stems
+
+
+def _stem_similarity(a, b):
+    if a == b:
+        return 1.0
+    if len(a) >= 3 and len(b) >= 3 and (a in b or b in a):
+        return 0.85
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _stem_coverage(source, target):
+    if not source:
+        return 0.0
+    hits = sum(1 for word in source
+               if max((_stem_similarity(word, other) for other in target), default=0.0) >= 0.75)
+    return hits / float(len(source))
+
+
+def _paraphrase_alignment_score(original, current):
+    """Lexical similarity strengthened by shared content-word coverage.
+
+    A humanised paraphrase ("The other opened the spreadsheet..." vs "Another reopens the
+    spreadsheet...") keeps the source content words but changes word order and inflections, so
+    plain sequence ratio stays under the old threshold. Coverage is symmetric (both sentences
+    must be represented), so an unrelated sentence or a sentence that only borrows a few
+    generic words still scores low.
+    """
+    ratio = _ratio(original, current)
+    o_stems = _content_stems(original)
+    c_stems = _content_stems(current)
+    if not o_stems or not c_stems:
+        return ratio
+    coverage = min(_stem_coverage(o_stems, c_stems), _stem_coverage(c_stems, o_stems))
+    return max(ratio, 0.5 * ratio + 0.5 * coverage)
+
+
 def _sentence_matches(base_text, cur_text, st=None):
     """Align sentences, including combined/split variants, without deleting humanised wording."""
     bs = _sentence_tuples(type("P", (), {"text": base_text})())
@@ -621,7 +732,7 @@ def _sentence_matches(base_text, cur_text, st=None):
     for bi, b in enumerate(bs):
         scores = []
         for ci, c in enumerate(cs):
-            r = _ratio(b, c)
+            r = _paraphrase_alignment_score(b, c)
             if semantic is not None:
                 r = max(r, float(semantic[bi, ci]))
             scores.append((r, ci))
@@ -630,7 +741,7 @@ def _sentence_matches(base_text, cur_text, st=None):
         second = scores[1][0] if len(scores) > 1 else 0.0
         contained_claim = (best_i is not None
                            and _is_contained_claim(b, cs[best_i]))
-        if best_i is None or (br < 0.55 and not contained_claim) or best_i in used:
+        if best_i is None or (br < PARAPHRASE_MATCH_THRESHOLD and not contained_claim) or best_i in used:
             unmatched.append((bi, b))
             continue
         # Ambiguity guard: a clear winner is required. When the runner-up is nearly as close,
@@ -644,7 +755,8 @@ def _sentence_matches(base_text, cur_text, st=None):
     return bs, cs, matches, unmatched, ambiguous
 
 
-def analyse(base, cur, st=None, log=print, protected_locations=None):
+def analyse(base, cur, st=None, log=print, protected_locations=None,
+           protected_texts=None):
     """Analyse original -> humanised content. Returns rows, repairs and summary."""
     rows = []
     repairs = {
@@ -655,6 +767,7 @@ def analyse(base, cur, st=None, log=print, protected_locations=None):
     }
     cur_by_idx = {p.idx: p for p in _paragraphs(cur)}
     protected_locations = set(protected_locations or [])
+    protected_texts = set(protected_texts or [])
     matches, unmatched = _align_paragraphs(base, cur, st)
     full_matches, _, _ = _align_paragraphs_detailed(base, cur, st)
     cur_paras = _paragraphs(cur)
@@ -755,7 +868,8 @@ def analyse(base, cur, st=None, log=print, protected_locations=None):
                              reason="missing sentence aligned to the same paragraph"))
 
         for bi, ci in sent_matches.items():
-            if (cp.idx, ci) in protected_locations:
+            if ((cp.idx, ci) in protected_locations
+                    or (cp.idx, cs[ci]) in protected_texts):
                 rows.append(dict(section=bp.section, kind=bp.kind,
                                  original=bs[bi], current=cs[ci],
                                  outcome="preserved", issue_type="none",
@@ -802,6 +916,15 @@ def analyse(base, cur, st=None, log=print, protected_locations=None):
             if ci in represented:
                 continue
             if not c.strip():
+                continue
+            if ((cp.idx, ci) in protected_locations
+                    or (cp.idx, c) in protected_texts):
+                rows.append(dict(section=bp.section, kind=bp.kind,
+                                 original="", current=c,
+                                 outcome="preserved", issue_type="none",
+                                 confidence=1.0,
+                                 evidence="verified humanised sentence preserved",
+                                 reason="humanised wording retained"))
                 continue
             if any(_ratio(b, c) >= 0.70 or _is_contained_claim(c, b) for b in bs):
                 continue

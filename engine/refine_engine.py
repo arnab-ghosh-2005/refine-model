@@ -518,7 +518,11 @@ ABBR = ["et al.", "e.g.", "i.e.", "vs.", "etc.", "approx.", "No.", "Dr.", "Mr.",
 def split_sentences(text):
     chars = list(text)
     for ab in ABBR:
-        for m in re.finditer(re.escape(ab), text):
+        # Abbreviations only count as abbreviations when they are a whole token: "p." must
+        # not match the final two characters of "sleep.", which would hide the sentence
+        # boundary after a normal word that happens to end in the same letters.
+        pat = re.compile(r"(?<![A-Za-z])" + re.escape(ab))
+        for m in pat.finditer(text):
             for i in range(m.start(), m.end()):
                 if text[i] == ".":
                     chars[i] = "\u2024"
@@ -735,6 +739,13 @@ def rule_grammar(s, cfg, ctx):
     out.extend(grammar_rules.however_punctuation(s))
     out.extend(grammar_rules.decimal_join(s))
     out.extend(grammar_rules.article_correction(s))
+    out.extend(grammar_rules.modal_verb_agreement(s))
+    out.extend(grammar_rules.possessive_apostrophe(s))
+    out.extend(grammar_rules.common_spelling(s))
+    out.extend(grammar_rules.look_at_if(s))
+    out.extend(grammar_rules.look_at_how_comma(s))
+    out.extend(grammar_rules.past_tense_number(s))
+    out.extend(grammar_rules.there_were_evidence(s))
     return out
 
 
@@ -1308,6 +1319,16 @@ def repair_malformed_citations(text, style="Harvard"):
 
 
 
+def _tighten_punctuation_spacing(text):
+    """Close spaces before punctuation, but never join a '?' that introduces an amount.
+
+    A lost-currency placeholder ("cost is ?20 million") must keep the separating space;
+    treating that '?' as sentence punctuation would corrupt the preserved wording.
+    """
+    text = re.sub(r"\s+([,.!])", r"\1", text)
+    return re.sub(r"\s+\?(?!\s*\d)", "?", text)
+
+
 def deduplicate_citations(text):
     """Remove a later duplicate citation in the same sentence only."""
     seen = set()
@@ -1332,7 +1353,7 @@ def deduplicate_citations(text):
         if left.endswith(";") or right.startswith(";"):
             continue
         text = left + (" " if right else "") + right
-    text = re.sub(r"\s+([,.!?])", r"\1", text)
+    text = _tighten_punctuation_spacing(text)
     return text, len(removals)
 
 
@@ -1683,7 +1704,7 @@ def _repair_narrative_author_groups(text, ref_texts, style, unresolved):
                             reference=matches[0][:160]))
     for start, end, value in sorted(replacements, reverse=True):
         text = text[:start] + value + text[end:]
-    text = re.sub(r"\s+([,.!?])", r"\1", text)
+    text = _tighten_punctuation_spacing(text)
     text = re.sub(r"\\s{2,}", " ", text)
     return text, changes
 
@@ -2111,6 +2132,17 @@ def compute_compliance(doc, cfg, trim, ref_rows, ref_note, restored_words=0):
             pass
     return dict(rows=rows, refs=refs_sheet, spots=spots, words=words, cited=len(cited), verified=verified_n,
                 bib=len(ref_paras))
+
+
+def _provider_usage_snapshot(provider):
+    """Copy provider usage under its lock so concurrent batch threads cannot tear it."""
+    if not hasattr(provider, "usage"):
+        return None
+    lock = getattr(provider, "usage_lock", None)
+    if lock is None:
+        return dict(provider.usage)
+    with lock:
+        return dict(provider.usage)
 
 
 def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_path=None):
@@ -2925,6 +2957,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
         cur_doc = Docx(out_docx)
         semantic_recovery_report = None
         protected_locations = []
+        protected_texts = []
         if getattr(backends, "semantic_pipeline", None) is not None:
             try:
                 try:
@@ -2934,6 +2967,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                 semantic_rows, semantic_repairs, semantic_metrics = SR.recover_document(
                     base_doc, cur_doc, backends.semantic_pipeline, backends.st)
                 protected_locations = semantic_metrics.get("protected_locations", [])
+                protected_texts = semantic_metrics.get("protected_texts", [])
                 semantic_edits, semantic_changed = DR.apply(
                     base_doc, cur_doc, semantic_repairs, new_id, log)
                 semantic_recovery_changed = bool(semantic_changed)
@@ -2960,8 +2994,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                     metrics=semantic_metrics,
                     paragraphs_changed=semantic_changed,
                     provider_model=getattr(provider, "model", None),
-                    provider_usage=dict(getattr(provider, "usage", {}))
-                    if hasattr(provider, "usage") else None,
+                    provider_usage=_provider_usage_snapshot(provider),
                 )
             except Exception as e:
                 semantic_recovery_report = dict(
@@ -2980,7 +3013,8 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                 )
         dual_rows, dual_repairs, dual_summary = DR.analyse(
             base_doc, cur_doc, backends.st, log,
-            protected_locations=protected_locations)
+            protected_locations=protected_locations,
+            protected_texts=protected_texts)
         dual_edits, dual_changed = DR.apply(base_doc, cur_doc, dual_repairs, new_id, log)
         if dual_changed:
             edits.extend(dual_edits)
@@ -3014,11 +3048,51 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             baseline_path, in_path, out_docx)
         final_saved = Docx(out_docx)
         final_rows, _, final_summary = DR.analyse(
-            base_doc, final_saved, backends.st, log)
+            base_doc, final_saved, backends.st, log,
+            protected_locations=protected_locations,
+            protected_texts=protected_texts)
         dual_recovery["final_validation"] = dict(
             rows=final_rows, summary=final_summary,
             validation=DR.validate(base_doc, final_saved, final_rows))
         log("  dual-document recovery: %s" % dual_summary)
+
+    # --------------------------- Independent grammar/spelling pass -----------------------------
+    # Semantic recovery and grammar correction are deliberately separate. This pass runs only
+    # after every semantic recovery operation, so a source fallback cannot reintroduce a
+    # grammar or spelling error after the semantic decision was made.
+    doc, grammar_edits = post_semantic_grammar_pass(
+        out_docx, cfg, new_id, log)
+    if grammar_edits:
+        edits.extend(grammar_edits)
+        recovery_edits.extend(grammar_edits)
+
+    if dual_recovery:
+        final_saved = Docx(out_docx)
+        final_rows, _, final_summary = DR.analyse(
+            base_doc, final_saved, backends.st, log,
+            protected_locations=protected_locations,
+            protected_texts=protected_texts)
+        dual_recovery["final_validation"] = dict(
+            rows=final_rows, summary=final_summary,
+            validation=DR.validate(base_doc, final_saved, final_rows))
+
+    # --------------------------- Independent factual-review validation ------------------------
+    try:
+        try:
+            from . import fact_validation as FV
+        except ImportError:
+            import fact_validation as FV
+        raw_doc = Docx(baseline_path) if baseline_path else None
+        humanised_doc = Docx(in_path)
+        final_doc = Docx(out_docx)
+        fact_report = FV.validate_docs(
+            final_doc, raw_doc=raw_doc, humanised_doc=humanised_doc)
+    except Exception as e:
+        fact_report = dict(
+            issues=[],
+            summary=dict(issues=0, unresolved=0, introduced=0),
+            error="factual validation unavailable: %s" % str(e)[:120],
+        )
 
     # --------------------------- Citation suffix verification (reopens the saved DOCX) ----------
     saved_doc = Docx(out_docx)
@@ -3066,6 +3140,17 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
 
     # --------------------------- Flags --------------------------------------------------------
     flags = build_flags(doc, jobs, cfg, backends, variant)
+    sec_of = {p.idx: p.section for p in doc.paras}
+    for issue in fact_report.get("issues", []):
+        para = issue.get("paragraph")
+        flags.append(Flag(
+            sec_of.get(para, ""),
+            para if para is not None else -1,
+            issue.get("type", "Factual contradiction"),
+            issue.get("severity", "High"),
+            issue.get("evidence", "")[:230],
+            issue.get("suggestion", "Verify the claim before release."),
+        ))
 
     # --------------------------- Integrity + report -------------------------------------------
     semantic_recovery_changed = bool(
@@ -3099,7 +3184,7 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                       fv["summary"].get("restored", 0),
                       fv["summary"].get("corrected", 0))))
     # Task 7 read-back: every applied sentence must be present in the saved DOCX, so the report matches the file.
-    readback = final_readback_check(out_docx, jobs + opener_only, recovery_edits)
+    readback = final_readback_check(out_docx, edits)
     integrity.append(readback)
     integrity.append(final_citation_structure_check(saved_doc))
     edits = _final_applied_edits(out_docx, edits)
@@ -3117,11 +3202,25 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
             ref_note = "Reference check could not run: %s" % str(e)[:100]
     restored_words = sum(len(w.split()) for x in citation_restorations for w in x.get("restored", []))
     compliance = compute_compliance(doc, cfg, trim, ref_rows, ref_note, restored_words)
+    grammar_remaining = sum(
+        sum(grammar_rules.grammar_error_types(p.text).values())
+        + grammar_rules.residual_agreement_errors(p.text)
+        for p in doc.paras
+        if p.kind in ("body", "short") and not p.in_table
+    )
+    quality_metrics = _quality_metrics(
+        edits, integrity, dual_recovery, fact_report,
+        grammar_remaining=grammar_remaining)
     meta = dict(base=base, variant=variant, changed_paras=changed_paras, body_paras=len(body),
                 backends=dict(backends.status), compliance=compliance, trim=trim,
                 suffix_audit=suffix_rows, compliance_status=compliance_status,
                 citation_restorations=citation_restorations, citation_recovery=recovery,
-                dual_document_recovery=dual_recovery)
+                dual_document_recovery=dual_recovery,
+                fact_validation=fact_report,
+                post_semantic_grammar=dict(
+                    sentences_corrected=len(grammar_edits),
+                    remaining_errors=grammar_remaining),
+                quality_metrics=quality_metrics)
     xlsx = os.path.join(out_dir, base + "_refinement_report.xlsx")
     stats = write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta)
     audit = os.path.join(out_dir, base + "_audit_log.json")
@@ -3134,6 +3233,11 @@ def refine_file(in_path, out_dir, cfg=None, backends=None, log=print, baseline_p
                        citation_restorations=citation_restorations,
                        citation_recovery=recovery,
                        dual_document_recovery=dual_recovery,
+                       fact_validation=fact_report,
+                       post_semantic_grammar=dict(
+                           sentences_corrected=len(grammar_edits),
+                           remaining_errors=grammar_remaining),
+                       quality_metrics=quality_metrics,
                        edits=[asdict(e) for e in edits], flags=[asdict(x) for x in flags],
                        rejected_retry_candidates=rejected_candidates,
                        minimum_edit_flow=dict(
@@ -3273,7 +3377,11 @@ def final_citation_structure_check(doc):
     for p in doc.paras:
         if p.kind not in ("body", "short", "caption") or p.in_table:
             continue
-        if MAL_UNBRACKETED_CIT.search(p.text):
+        unbracketed = [
+            m for m in MAL_UNBRACKETED_CIT.finditer(p.text)
+            if not _inside_brackets(p.text, m.start())
+        ]
+        if unbracketed:
             malformed.append(p.text)
         for sent_start, sent_end in split_sentences(p.text):
             sent = p.text[sent_start:sent_end]
@@ -3290,6 +3398,54 @@ def final_citation_structure_check(doc):
     return dict(check="Saved DOCX citation structure", passed=not malformed and not duplicates,
                 detail="%d malformed sequence(s), %d duplicate citation tail(s)" %
                        (len(malformed), len(duplicates)), malformed=malformed, duplicates=duplicates)
+
+
+def post_semantic_grammar_pass(out_docx, cfg, new_id, log=print):
+    """Run an independent deterministic grammar/spelling pass after semantic recovery."""
+    saved = Docx(out_docx)
+    grammar_edits = []
+    for p in saved.paras:
+        if p.kind not in ("body", "short", "caption") or p.in_table:
+            continue
+        paragraph_text = p.text
+        changed = False
+        spans = split_sentences(paragraph_text)
+        for sent_idx, (start, end) in reversed(list(enumerate(spans))):
+            original = paragraph_text[start:end]
+            candidate = original
+            matches = sorted(rule_grammar(candidate, cfg, {}), key=lambda m: m[0], reverse=True)
+            applied = []
+            for st, en, rep, label in matches:
+                if any(st < b and en > a for a, b in applied):
+                    continue
+                cand = _apply_one(candidate, st, en, rep)
+                spans = protected_spans(candidate, cfg.glossary)
+                if overlaps(st, en, spans):
+                    continue
+                if grammar_rules.is_genuine_fix(candidate, cand) != "genuine":
+                    continue
+                candidate = cand
+                applied.append((st, en))
+            if candidate == original:
+                continue
+            grammar_edits.append(Edit(
+                new_id(), p.section, p.idx, sent_idx, "Grammar",
+                "Independent post-semantic grammar pass",
+                original, candidate, original, candidate, "Applied",
+                "deterministic grammar/spelling validation after semantic recovery",
+            ))
+            paragraph_text = paragraph_text[:start] + candidate + paragraph_text[end:]
+            changed = True
+        if changed and write_paragraph_text(p.el, paragraph_text):
+            p.text = paragraph_text
+    if grammar_edits:
+        new_xml = etree.tostring(saved.root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        with zipfile.ZipFile(out_docx, "w") as zout:
+            for zi in saved.zin.infolist():
+                data = new_xml if zi.filename == "word/document.xml" else saved.zin.read(zi.filename)
+                zout.writestr(zi, data)
+        log("  independent grammar pass: %d sentence(s) corrected" % len(grammar_edits))
+    return saved, grammar_edits
 
 
 def _normalise_readback_text(text):
@@ -3335,6 +3491,28 @@ def final_readback_check(out_docx, jobs, recovery_edits=None):
     text = "\n".join(p.text for p in _Doc(out_docx).paragraphs)
     norm = _normalise_readback_text
     body = norm(text)
+    if jobs and hasattr(jobs[0], "after"):
+        targets = [
+            edit for edit in _final_applied_edits(out_docx, jobs)
+            if edit.status == "Applied"
+        ]
+        missing = []
+        for edit in targets:
+            after = norm(edit.after)
+            before = norm(getattr(edit, "before", ""))
+            found = after in body if after else bool(before and before not in body)
+            if not found:
+                missing.append(after or before)
+        verified = len(targets) - len(missing)
+        return dict(
+            check="Every applied correction is present in the saved DOCX "
+                  "(read-back, final sentence text)",
+            passed=not missing,
+            detail="%d of %d corrected sentences found in the saved file"
+                   % (verified, len(targets)),
+            verified=verified,
+            total=len(targets),
+        )
     recovery_edits = [
         e for e in (recovery_edits or [])
         if e.status == "Applied"
@@ -3360,9 +3538,12 @@ def final_readback_check(out_docx, jobs, recovery_edits=None):
         found = after in body if after else bool(before and before not in body)
         if not found:
             missing.append(after or before)
+    verified = len(targets) - len(missing)
     return dict(check="Every applied correction is present in the saved DOCX (read-back, final sentence text)",
                 passed=not missing,
-                detail="%d of %d corrected sentences found in the saved file" % (len(targets) - len(missing), len(targets)))
+                detail="%d of %d corrected sentences found in the saved file" % (verified, len(targets)),
+                verified=verified,
+                total=len(targets))
 
 
 def verify_integrity(orig_path, new_path, doc, cfg, deleted_items=None, corrected_paras=None, trim=None,
@@ -3556,6 +3737,54 @@ def outcome_summary(rows):
                 by_category={"%s | %s" % k: v for k, v in sorted(by_cat.items())})
 
 
+def _quality_metrics(edits, integrity, dual_recovery, fact_report,
+                     grammar_remaining=0):
+    applied = [e for e in edits if e.status == "Applied"]
+    proposed = len(edits)
+    readback = next(
+        (i for i in integrity if "read-back" in i["check"]),
+        {},
+    )
+    verified = int(readback.get("verified", 0))
+    total = int(readback.get("total", 0))
+    semantic_rows = []
+    if dual_recovery and dual_recovery.get("semantic_recovery"):
+        semantic_rows = dual_recovery["semantic_recovery"].get("rows", [])
+    semantic_corrected = sum(
+        1 for row in semantic_rows if row.get("outcome") == "corrected")
+    semantic_unresolved = sum(
+        1 for row in semantic_rows
+        if row.get("outcome") == "unresolved"
+        and row.get("issue_type") != "extra_humanised_sentence")
+    semantic_denominator = semantic_corrected + semantic_unresolved
+    fact_issues = fact_report.get("issues", [])
+    unresolved_contradictions = (
+        semantic_unresolved
+        + len(fact_issues)
+        + (dual_recovery.get("final_validation", {}).get("summary", {}).get(
+            "unresolved", 0) if dual_recovery else 0)
+    )
+    errors_remaining = unresolved_contradictions + grammar_remaining
+    human_review = (
+        sum(1 for e in applied if e.review == "Yes")
+        + unresolved_contradictions
+    )
+    return {
+        "edit_acceptance_rate": round(
+            100.0 * len(applied) / proposed, 1) if proposed else 100.0,
+        "verified_correction_rate": round(
+            100.0 * verified / total, 1) if total else 100.0,
+        "errors_introduced": int(
+            fact_report.get("summary", {}).get("introduced", 0)),
+        "errors_remaining": int(errors_remaining),
+        "semantic_recovery_rate": round(
+            100.0 * semantic_corrected / semantic_denominator, 1)
+        if semantic_denominator else 100.0,
+        "unresolved_contradictions": int(unresolved_contradictions),
+        "human_review_requirements": int(human_review),
+    }
+
+
 def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cfg, meta):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -3604,6 +3833,16 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
     stats.update(words_before=trim.get("before"), words_after=comp.get("words"), words_trimmed=trim.get("trimmed"),
                  citations_distinct=comp.get("cited"), bibliography=comp.get("bib"), verified_sources=comp.get("verified"),
                  compliance_fails=sum(1 for r in comp.get("rows", []) if r[3] == "FAIL"))
+    quality = meta.get("quality_metrics") or {}
+    stats.update(
+        edit_acceptance_rate=quality.get("edit_acceptance_rate", gate_rate),
+        verified_correction_rate=quality.get("verified_correction_rate", 100.0),
+        errors_introduced=quality.get("errors_introduced", 0),
+        errors_remaining=quality.get("errors_remaining", 0),
+        semantic_recovery_rate=quality.get("semantic_recovery_rate", 100.0),
+        unresolved_contradictions=quality.get("unresolved_contradictions", 0),
+        human_review_requirements=quality.get("human_review_requirements", 0),
+    )
 
     # Summary ----------------------------------------------------------------------------------
     ws = wb.active
@@ -3628,6 +3867,15 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
         ("Lowest meaning similarity of an applied edit", stats["min_similarity"]),
         ("Reviewer acceptance rate (fill 'Reviewer decision' on Changes sheet)",
          '=IFERROR(COUNTIF(Changes!N:N,"Accept")/(COUNTIF(Changes!N:N,"Accept")+COUNTIF(Changes!N:N,"Reject")),"not reviewed yet")'),
+        ("", ""),
+        ("QUALITY METRICS", ""),
+        ("Edit acceptance rate", "%.1f%%" % stats["edit_acceptance_rate"]),
+        ("Verified correction rate", "%.1f%%" % stats["verified_correction_rate"]),
+        ("Errors introduced", stats["errors_introduced"]),
+        ("Errors remaining", stats["errors_remaining"]),
+        ("Semantic recovery rate", "%.1f%%" % stats["semantic_recovery_rate"]),
+        ("Unresolved contradictions", stats["unresolved_contradictions"]),
+        ("Human review requirements", stats["human_review_requirements"]),
         ("", ""),
         ("ASSIGNMENT RULES", ""),
     ] + [(r[0], "%s  (need %s)  ->  %s" % (r[2], r[1], r[3])) for r in (meta.get("compliance") or {}).get("rows", [])
@@ -3654,7 +3902,8 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
     for row in ws.iter_rows():
         for c in row:
             c.alignment = Alignment(wrap_text=True, vertical="top")
-        if row[0].value in ("QUALITY CHECKS", "ASSIGNMENT RULES", "VOLUME", "COMPONENT STATUS", "HOW TO READ THIS"):
+        if row[0].value in ("QUALITY CHECKS", "QUALITY METRICS", "ASSIGNMENT RULES",
+                            "VOLUME", "COMPONENT STATUS", "HOW TO READ THIS"):
             for c in row:
                 c.font, c.fill = Font(bold=True, color="FFFFFF"), HEAD
     for row in ws.iter_rows(min_row=1):
@@ -3662,6 +3911,26 @@ def write_report(xlsx, in_path, out_docx, doc, jobs, edits, flags, integrity, cf
             row[0].fill = row[1].fill = BAD
         if row[0].value == "Format & design identical to original":
             row[1].fill = GOOD if fmt_ok else BAD
+
+    sheet(wb.create_sheet("Quality Metrics"),
+          ["Metric", "Value", "Definition"],
+          [
+              ["Edit acceptance rate", stats["edit_acceptance_rate"],
+               "Applied edits divided by proposed edits."],
+              ["Verified correction rate", stats["verified_correction_rate"],
+               "Applied corrections confirmed present in the saved DOCX."],
+              ["Errors introduced", stats["errors_introduced"],
+               "Independent factual/grammar regressions introduced by the run."],
+              ["Errors remaining", stats["errors_remaining"],
+               "Unresolved contradictions and remaining deterministic grammar errors."],
+              ["Semantic recovery rate", stats["semantic_recovery_rate"],
+               "Verified semantic corrections divided by semantic correction candidates."],
+              ["Unresolved contradictions", stats["unresolved_contradictions"],
+               "Source-grounded contradictions that require review."],
+              ["Human review requirements", stats["human_review_requirements"],
+               "Applied edits needing review plus unresolved contradictions."],
+          ],
+          [32, 18, 72])
 
     # By Section -------------------------------------------------------------------------------
     order, secs = [], {}

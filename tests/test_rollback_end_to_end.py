@@ -52,11 +52,17 @@ class RollbackEndToEnd(unittest.TestCase):
         cls._tmp = tempfile.mkdtemp(prefix="refine_test_data_")
         cls._orig_settings = main.settings
         main.settings = dataclasses.replace(main.settings, data_dir=cls._tmp)
+        # service/.env may set USE_MODEL_REWRITE=false for production. This test
+        # exercises the rewrite-and-rollback gate, so force the rewrite path on
+        # for the duration of the class only; .env loading itself is unchanged.
+        cls._env_patch = mock.patch.dict(os.environ, {"USE_MODEL_REWRITE": "true"})
+        cls._env_patch.start()
         cls._ctx = TestClient(app); cls.client = cls._ctx.__enter__()
 
     @classmethod
     def tearDownClass(cls):
         cls._ctx.__exit__(None, None, None)
+        cls._env_patch.stop()
         cls._main.settings = cls._orig_settings
         shutil.rmtree(cls._tmp, ignore_errors=True)
 

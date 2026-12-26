@@ -248,6 +248,38 @@ class DualDocumentRecovery(unittest.TestCase):
                             for r in rows))
         self.assertFalse(repairs["sentence_replace"])
 
+    def test_leading_article_proper_name_change_is_corrected(self):
+        original = _docx([
+            "The Norwich transport authority introduced contactless ticketing."
+        ])
+        humanised = _docx([
+            "The Exeter transport authority introduced contactless ticketing."
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 1)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(
+            cur.paras[1].text,
+            "The Norwich transport authority introduced contactless ticketing.")
+        self.assertTrue(any(r["issue_type"] == "entity_or_actor_changed" for r in rows))
+
+    def test_responsible_actor_change_is_corrected(self):
+        original = _docx([
+            "The design team is responsible for updating the safety manual."
+        ])
+        humanised = _docx([
+            "The field team is responsible for updating the safety manual."
+        ])
+        base, cur = E.Docx(original), E.Docx(humanised)
+        rows, repairs, summary = DR.analyse(base, cur)
+        self.assertEqual(summary["sentences_replaced"], 1)
+        DR.apply(base, cur, repairs, iter(range(100)).__next__)
+        self.assertEqual(
+            cur.paras[1].text,
+            "The design team is responsible for updating the safety manual.")
+        self.assertTrue(any(r["issue_type"] == "responsibility_changed" for r in rows))
+
 
 class SentenceAlignment(unittest.TestCase):
     """Positive, negative and ambiguous alignment cases for the sentence matcher."""

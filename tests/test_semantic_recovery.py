@@ -309,7 +309,8 @@ class AnthropicSemanticProviderTests(unittest.TestCase):
         }
         transport = MockTransport([payload])
         provider = AnthropicSemanticProvider(
-            api_key="test-secret", transport=transport, sleep=lambda _: None)
+            api_key="test-secret", transport=transport, sleep=lambda _: None,
+            max_tokens=8192)
         provider.detect_batch([{"id": "1", "original": "A", "damaged": "A"}])
         body = json.loads(transport.requests[0][0].data.decode("utf-8"))
         # A single case can use ~740 output tokens, so a batch of 8 needs far
@@ -659,6 +660,59 @@ class SemanticPipelineTests(unittest.TestCase):
         self.assertEqual(pipeline.metrics["cache_hits"], 1)
         self.assertEqual(pipeline.metrics["cache_misses"], 1)
 
+    def test_organisational_citation_attribution_change_is_flagged(self):
+        issue = DR._semantic_issue_details(
+            "Most enquiries were resolved within 24 hours (Home Office, 2026c).",
+            "Most enquiries were resolved within 24 hours according to Home Office records (2026c).")
+        self.assertIsNotNone(issue)
+        self.assertEqual(issue["issue_type"], "citation_attribution_changed")
+
+    def test_deterministic_crosscheck_overrides_provider_no_error_row(self):
+        class NegativeProvider:
+            def detect_batch(self, items):
+                return [{
+                    "id": items[0]["id"],
+                    "has_semantic_error": False,
+                    "issue_type": "none",
+                    "confidence": 0.6,
+                    "evidence": "provider missed it",
+                    "correction_instruction": "No change.",
+                    "preserve": [],
+                    "edits": [],
+                }]
+
+        pipeline = SemanticRecoveryPipeline(
+            NegativeProvider(), object(), SemanticValidator(), max_rewrites=0)
+        original = "The project costs £20 million and begins in 2025."
+        damaged = "The project costs $20 million and begins in 2025."
+        first = pipeline.process_pair("x", original, damaged)
+        second = pipeline.process_pair("x", original, damaged)
+        self.assertEqual(first["outcome"], "corrected")
+        self.assertEqual(first["candidate"], original)
+        self.assertTrue(first["instruction"].get("cross_checked"))
+        self.assertEqual(second["outcome"], "corrected")
+        self.assertEqual(second["candidate"], original)
+
+    def test_valid_paraphrases_are_preserved_by_heuristic_path(self):
+        pipeline = SemanticRecoveryPipeline(
+            HeuristicFallbackProvider(), object(), SemanticValidator(),
+            max_rewrites=0)
+        paraphrases = [
+            ("The committee reduces waste across the region.",
+             "The committee decreases waste throughout the region."),
+            ("The scheme raises the minimum stipend each autumn.",
+             "The scheme increases the minimum stipend each autumn."),
+            ("The trust funds small repairs to community halls.",
+             "The trust supports small repairs to community halls."),
+            ("The board reviews the annual report before the meeting.",
+             "The board examines the annual report prior to the meeting."),
+        ]
+        for original, damaged in paraphrases:
+            with self.subTest(damaged=damaged):
+                result = pipeline.process_pair("p", original, damaged)
+                self.assertEqual(result["outcome"], "preserved")
+                self.assertEqual(result["candidate"], damaged)
+
     def test_recover_document_marks_extra_sentence_for_removal(self):
         class Provider:
             def detect_batch(self, items):
@@ -707,6 +761,22 @@ class SemanticPipelineTests(unittest.TestCase):
                             for r in rows))
         self.assertTrue(repairs["sentence_replace"])
         self.assertIn((0, 1), metrics["protected_locations"])
+
+    def test_post_semantic_grammar_pass_corrects_modal_error(self):
+        tempdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tempdir, ignore_errors=True)
+        path = os.path.join(tempdir, "grammar.docx")
+        from docx import Document
+        d = Document()
+        d.add_paragraph("A request could feels urgent.")
+        d.save(path)
+        saved, edits = E.post_semantic_grammar_pass(
+            path, E.Config(intensity="strong"),
+            iter(range(100)).__next__,
+        )
+        self.assertEqual(saved.paras[0].text,
+                         "A request could feel urgent.")
+        self.assertEqual(len(edits), 1)
 
 
 if __name__ == "__main__":

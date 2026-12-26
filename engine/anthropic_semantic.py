@@ -17,6 +17,7 @@ DEFAULT_API_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 8192
 RETRYABLE_STATUS = {429, 502, 503, 529}
 MAX_RETRIES = 5
+ROW_RETRY_ATTEMPTS = 3
 BASE_BACKOFF_SECONDS = 1.0
 MAX_BACKOFF_SECONDS = 30.0
 ISSUE_TYPES = {
@@ -169,7 +170,10 @@ class AnthropicSemanticProvider:
             for item in items
         ]
         return (
-            "Compare each original source sentence with its damaged sentence.\n"
+            "Compare each original source sentence with its damaged humanised sentence.\n"
+            "Use the original only as evidence for intended meaning and factual content.\n"
+            "Do not assume that the original's wording, grammar, citation or numeric claim is correct.\n"
+            "Preserve valid humanised wording. Change only the exact damaged span that is wrong.\n"
             "Return JSON only: {\"results\":[{\"id\":\"...\","
             "\"has_semantic_error\":true,\"issue_type\":\"...\",\"confidence\":0.0,"
             "\"edits\":[{\"find\":\"exact damaged substring\",\"replace\":\"source text\"}]}]}.\n"
@@ -177,8 +181,9 @@ class AnthropicSemanticProvider:
             "entity_or_actor, responsibility, terminology, citation, "
             "semantic_distortion, fabricated_claim, timeline, grammar, redundant_content.\n"
             "Use edits for every error. Prefer short exact find-and-replace edits. "
-            "An empty original means no source counterpart; use redundant_content "
-            "and replace the exact damaged sentence with an empty string. "
+            "An empty original means no source counterpart. If the damaged sentence is "
+            "content-free filler, use redundant_content and replace it with an empty string; "
+            "if it carries substantive content, report the issue but do not delete it.\n"
             "Do not invent facts or change valid wording.\n"
             "Input:\n" + json.dumps(payload, ensure_ascii=False)
         )
@@ -242,7 +247,12 @@ class AnthropicSemanticProvider:
         }
 
     def _detect_batch_once(self, batch):
-        results = []
+        """Request one batch and return ``(rows, errors)`` for the inputs supplied.
+
+        ``rows`` is aligned with ``batch``; a row that fails strict schema
+        validation is ``None`` and its error is recorded in ``errors`` by id.
+        Transport, JSON-shape and stop-reason failures raise for the whole batch.
+        """
         body = {
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -261,21 +271,84 @@ class AnthropicSemanticProvider:
         if not isinstance(rows, list) or len(rows) != len(batch):
             raise RuntimeError("Anthropic JSON result count mismatch")
         by_id = {row.get("id"): row for row in rows if isinstance(row, dict)}
+        results = []
+        errors = {}
         for item in batch:
-            results.append(self._validate_result(by_id.get(item["id"]), item["id"]))
-        return results
+            try:
+                results.append(self._validate_result(by_id.get(item["id"]), item["id"]))
+            except ValueError as exc:
+                results.append(None)
+                errors[item["id"]] = exc
+        return results, errors
 
-    def detect_batch(self, items):
+    def _run_batch(self, batch):
+        """Return ``(rows, errors)`` for one batch with bounded, row-scoped retries.
+
+        Whole-batch failures are not re-sent here because ``_request`` already
+        retries transport and HTTP errors with bounded backoff. Only rows that
+        failed schema validation are re-sent, up to ``ROW_RETRY_ATTEMPTS`` total
+        attempts, so valid rows from the same batch are never re-requested.
+        """
+        rows, errors = self._detect_batch_once(batch)
+        for attempt in range(1, ROW_RETRY_ATTEMPTS):
+            pending_index = [i for i, row in enumerate(rows) if row is None]
+            if not pending_index:
+                break
+            pending = [batch[i] for i in pending_index]
+            self.sleep(self._backoff_delay(attempt - 1))
+            try:
+                retry_rows, retry_errors = self._detect_batch_once(pending)
+            except Exception:
+                # Keep the original per-row schema error instead of masking it
+                # with a transient retry failure.
+                continue
+            for index, row in zip(pending_index, retry_rows):
+                if row is not None:
+                    rows[index] = row
+                    errors.pop(batch[index]["id"], None)
+                else:
+                    errors[batch[index]["id"]] = retry_errors.get(
+                        batch[index]["id"], ValueError("invalid row"))
+        return rows, errors
+
+    def detect_batch_partial(self, items):
+        """Detect items with per-batch failure isolation.
+
+        Returns ``(rows, errors)`` where ``rows`` is aligned with ``items``. A
+        row is ``None`` when it could not be validated or its batch failed;
+        ``errors`` maps item id to the exception that caused the failure.
+        Successful rows from other batches are always returned.
+        """
+        items = list(items)
         batches = [
             items[start:start + self.batch_size]
             for start in range(0, len(items), self.batch_size)
         ]
-        if len(batches) <= 1:
-            return self._detect_batch_once(batches[0]) if batches else []
-        with ThreadPoolExecutor(
-                max_workers=min(self.max_parallel_requests, len(batches))) as executor:
-            batch_results = list(executor.map(self._detect_batch_once, batches))
-        results = []
-        for rows in batch_results:
-            results.extend(rows)
-        return results
+        if not batches:
+            return [], {}
+
+        def run(batch):
+            try:
+                return self._run_batch(batch)
+            except Exception as exc:
+                return [None] * len(batch), {item["id"]: exc for item in batch}
+
+        if len(batches) == 1:
+            outcomes = [run(batches[0])]
+        else:
+            with ThreadPoolExecutor(
+                    max_workers=min(self.max_parallel_requests, len(batches))) as executor:
+                outcomes = list(executor.map(run, batches))
+        rows = []
+        errors = {}
+        for batch_rows, batch_errors in outcomes:
+            rows.extend(batch_rows)
+            errors.update(batch_errors)
+        return rows, errors
+
+    def detect_batch(self, items):
+        """Strict variant: raises the first error if any item could not be validated."""
+        rows, errors = self.detect_batch_partial(items)
+        if errors:
+            raise next(iter(errors.values()))
+        return rows

@@ -78,7 +78,7 @@
       <div class="row">
         <div>
           <label for="wordLimit">Word limit</label>
-          <input id="wordLimit" type="text" value="3000">
+          <input id="wordLimit" type="text" value="" placeholder="Optional">
         </div>
         <div>
           <label for="refs">Check references (Crossref)</label>
@@ -129,9 +129,12 @@ go.addEventListener("click", async () => {
       intensity: $("intensity").value,
       rewrite_tone: $("tone").value,
       contextual_style: $("contextual").value === "true",
-      word_limit: parseInt($("wordLimit").value, 10) || 3000,
       check_references: $("refs").value === "true",
     };
+    const wordLimit = parseInt($("wordLimit").value, 10);
+    if (Number.isFinite(wordLimit) && wordLimit > 0) {
+      options.word_limit = wordLimit;
+    }
     const form = new FormData();
     form.append("file", file, file.name);
     if (baselineInput.files.length) {

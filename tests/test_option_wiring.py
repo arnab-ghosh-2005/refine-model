@@ -34,6 +34,18 @@ class OptionAllowListTests(unittest.TestCase):
         self.assertFalse(cfg.contextual_style)
         self.assertFalse(cfg.short_expand)
 
+    def test_ui_does_not_default_to_a_3000_word_assignment(self):
+        index_path = os.path.join(
+            os.path.dirname(__file__), "..", "app", "static", "index.html")
+        with open(index_path, encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('id="wordLimit" type="text" value=""', html)
+        self.assertIn("if (Number.isFinite(wordLimit) && wordLimit > 0)", html)
+        self.assertNotIn(
+            'word_limit: parseInt($(\"wordLimit\").value, 10) || 3000',
+            html,
+        )
+
 
 class OptionApiTests(unittest.TestCase):
     def setUp(self):

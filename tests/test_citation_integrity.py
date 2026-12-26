@@ -38,6 +38,59 @@ class FalseCitationTests(unittest.TestCase):
         self.assertEqual(parsed[0][0], "chen")
 
 
+class SavedCitationStructureTests(unittest.TestCase):
+    class _Para:
+        kind = "body"
+        in_table = False
+
+        def __init__(self, text):
+            self.text = text
+
+    class _Doc:
+        def __init__(self, text):
+            self.paras = [SavedCitationStructureTests._Para(text)]
+
+    def test_parenthetical_multi_citation_is_not_malformed(self):
+        text = ("Evidence is shown (Beckel & Fisher, 2022; "
+                "Parent-Lamarche et al., 2026).")
+        result = E.final_citation_structure_check(self._Doc(text))
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["malformed"], [])
+
+    def test_unbracketed_multi_citation_is_still_rejected(self):
+        text = ("Evidence is shown Beckel & Fisher, 2022; "
+                "Parent-Lamarche et al., 2026.")
+        result = E.final_citation_structure_check(self._Doc(text))
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["malformed"], [text])
+
+
+class CurrencyPlaceholderSpacingTests(unittest.TestCase):
+    """Punctuation spacing cleanup must not join a lost-currency placeholder to its amount."""
+
+    def test_correct_citations_keeps_space_before_currency_placeholder(self):
+        text = "The final report states that the budget is 120 units and the cost is ?20 million."
+        out, changes, unresolved = E.correct_citations(text, [], "Harvard")
+        self.assertEqual(out, text)
+        self.assertEqual(changes, [])
+        self.assertEqual(unresolved, [])
+
+    def test_deduplicate_citations_keeps_space_before_placeholder(self):
+        out, removed = E.deduplicate_citations("The cost is ?20 million.")
+        self.assertEqual(out, "The cost is ?20 million.")
+        self.assertEqual(removed, 0)
+
+    def test_currency_symbol_spacing_is_not_rewritten(self):
+        text = "The cost is $ 20 million and the fee is £ 5 million."
+        out, _, _ = E.correct_citations(text, [], "Harvard")
+        self.assertEqual(out, text)
+
+    def test_real_punctuation_spacing_is_still_normalised(self):
+        out, removed = E.deduplicate_citations("The claim (Smith, 2020) .")
+        self.assertEqual(out, "The claim (Smith, 2020).")
+        self.assertEqual(removed, 0)
+
+
 class APAFormTests(unittest.TestCase):
     def test_narrative_and_parenthetical_forms_both_parse(self):
         n = E.parse_text_citations("Patel and Morgan (2021) argue this.")

@@ -33,6 +33,59 @@ class SubjectVerbAgreementTests(unittest.TestCase):
         # Not in the closed noun list: the rule does not guess the number.
         self.assertEqual(G.subject_verb_agreement("The zebra have stripes."), [])
 
+    def test_a_supervisor_send_is_past_tense(self):
+        s = "At 8:15 PM a supervisor send a message."
+        self.assertEqual(apply(s, G.subject_verb_agreement(s)),
+                         "At 8:15 PM a supervisor sent a message.")
+
+    def test_plural_outcomes_with_intervening_modifier(self):
+        s = "The study outcomes summarised in Table 1 does not include sleep quality."
+        self.assertEqual(apply(s, G.subject_verb_agreement(s)),
+                         "The study outcomes summarised in Table 1 do not include sleep quality.")
+
+
+class ModalAndPossessiveTests(unittest.TestCase):
+    def test_modal_requires_base_verb(self):
+        s = "A request could feels urgent."
+        self.assertEqual(apply(s, G.modal_verb_agreement(s)),
+                         "A request could feel urgent.")
+
+    def test_singular_possessive_apostrophe(self):
+        s = "Managers behaviour shapes the limits."
+        self.assertEqual(apply(s, G.possessive_apostrophe(s)),
+                         "Manager's behaviour shapes the limits.")
+
+    def test_plural_subject_is_not_possessive(self):
+        s = "Employees may choose where they work."
+        self.assertEqual(G.possessive_apostrophe(s), [])
+
+
+class CommonSpellingTests(unittest.TestCase):
+    def test_closed_spelling_mistakes_are_corrected(self):
+        s = "The distiction was assignd and sumarised."
+        self.assertEqual(apply(s, G.common_spelling(s)),
+                         "The distinction was assigned and summarised.")
+
+    def test_past_tense_number_construction_is_corrected(self):
+        s = "Six weeks later, 16 done so."
+        self.assertEqual(apply(s, G.past_tense_number(s)),
+                         "Six weeks later, 16 did so.")
+
+    def test_there_were_limited_evidence_is_corrected(self):
+        s = "There were limited evidence for the claim."
+        self.assertEqual(apply(s, G.there_were_evidence(s)),
+                         "There was limited evidence for the claim.")
+
+    def test_look_at_if_is_corrected(self):
+        s = "This project will look at if, and how, limits assist recovery."
+        self.assertEqual(apply(s, G.look_at_if(s)),
+                         "This project will look at how limits assist recovery.")
+
+    def test_look_at_how_comma_is_corrected(self):
+        s = "This project will look at how, setting limits assists recovery."
+        self.assertEqual(apply(s, G.look_at_how_comma(s)),
+                         "This project will look at how setting limits assists recovery.")
+
 
 class PunctuationTests(unittest.TestCase):
     def test_however_mid_sentence_gets_commas(self):
